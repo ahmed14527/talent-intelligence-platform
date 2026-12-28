@@ -1,0 +1,69 @@
+stages:
+  prepare_dataset:
+    cmd: python -m ml.datasets.pipeline --output-dir data/processed/synthetic_v1 --seed 42
+    deps:
+      - data/taxonomy/talent_taxonomy.json
+      - ml/datasets/synthetic.py
+      - ml/datasets/validation.py
+      - ml/datasets/pipeline.py
+    outs:
+      - data/processed/synthetic_v1/candidates.csv
+      - data/processed/synthetic_v1/jobs.csv
+      - data/processed/synthetic_v1/pairs.csv
+      - data/processed/synthetic_v1/career_transitions.csv
+      - data/processed/synthetic_v1/dataset_metadata.json
+    metrics:
+      - data/processed/synthetic_v1/quality_report.json:
+          cache: false
+
+  train_matching:
+    cmd: python -m ml.training.train --config configs/matching.yaml
+    deps:
+      - data/processed/synthetic_v1/dataset_metadata.json
+      - configs/matching.yaml
+      - ml/models/matching.py
+      - ml/training/train.py
+    outs:
+      - models_store/matching/v1/model.pt
+    metrics:
+      - models_store/matching/v1/metrics.json:
+          cache: false
+
+  train_ranking:
+    cmd: python -m ml.training.train --config configs/ranking.yaml
+    deps:
+      - data/processed/synthetic_v1/dataset_metadata.json
+      - configs/ranking.yaml
+      - ml/models/ranking.py
+      - ml/training/train.py
+    outs:
+      - models_store/ranking/v1/model.pt
+    metrics:
+      - models_store/ranking/v1/metrics.json:
+          cache: false
+
+  train_skill_gap:
+    cmd: python -m ml.training.train --config configs/skill_gap.yaml
+    deps:
+      - data/processed/synthetic_v1/dataset_metadata.json
+      - configs/skill_gap.yaml
+      - ml/models/skill_gap.py
+      - ml/training/train.py
+    outs:
+      - models_store/skill_gap/v1/model.pt
+    metrics:
+      - models_store/skill_gap/v1/metrics.json:
+          cache: false
+
+  train_career_path:
+    cmd: python -m ml.training.train --config configs/career_path.yaml
+    deps:
+      - data/processed/synthetic_v1/dataset_metadata.json
+      - configs/career_path.yaml
+      - ml/models/career_path.py
+      - ml/training/train.py
+    outs:
+      - models_store/career_path/v1/model.pt
+    metrics:
+      - models_store/career_path/v1/metrics.json:
+          cache: false
