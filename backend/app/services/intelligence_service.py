@@ -1,0 +1,522 @@
+"""Intelligence orchestration service connecting Backend ORM models to the PyTorch InferenceEngine."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import uuid
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from backend.app.core.config import Settings
+from backend.app.core.exceptions import ConflictError, NotFoundError, ServiceUnavailableError, ValidationAppError
+from backend.app.core.telemetry import (
+    ML_INFERENCE_BATCH_SIZE,
+    ML_INFERENCE_LATENCY_SECONDS,
+    ML_INFERENCE_REQUESTS_TOTAL,
+    ML_PREDICTION_SCORE,
+)
+from backend.app.models import (
+    Candidate,
+    IdempotencyKey,
+    InferenceLog,
+    Job,
+    MatchingRequest,
+    MatchingResult,
+    RankingResult,
+    Recommendation,
+)
+from backend.app.repositories.talent import CandidateRepository, JobRepository, MatchingRepository
+from ml.inference.engine import CandidatePayload, InferenceEngine, JobPayload
+
+
+def orm_candidate_to_payload(cand: Candidate) -> CandidatePayload:
+    edu_level = "bachelors"
+    if cand.education:
+        edu_level = cand.education[0].degree.lower()
+    elif isinstance(cand.parsed_metadata_json, dict) and cand.parsed_metadata_json.get("detected_education"):
+        edu_level = str(cand.parsed_metadata_json["detected_education"]).lower()
+
+    return CandidatePayload(
+        candidate_id=str(cand.id),
+        current_role=cand.current_role or cand.headline or "",
+        skills=[sk.normalized_name for sk in cand.skills],
+        years_experience=float(cand.years_experience),
+        education_level=edu_level,
+        summary=cand.summary or "",
+        certifications=list(cand.certifications_json or []),
+        job_history=[exp.title for exp in cand.experiences],
+    )
+
+
+def orm_job_to_payload(job: Job) -> JobPayload:
+    req = [r.normalized_skill for r in job.requirements if r.requirement_type == "required"]
+    pref = [r.normalized_skill for r in job.requirements if r.requirement_type == "preferred"]
+    return JobPayload(
+        job_id=str(job.id),
+        title=job.title,
+        required_skills=req,
+        preferred_skills=pref,
+        min_experience_years=float(job.min_experience_years),
+        education_requirement=job.education_requirement or "bachelors",
+        description=job.description or "",
+        responsibilities=job.responsibilities or "",
+    )
+
+
+class IntelligenceService:
+    """Orchestrates semantic matching, candidate ranking, skill gaps, career paths, and idempotency."""
+
+    def __init__(self, db: Session, settings: Settings, engine: InferenceEngine) -> None:
+        self.db = db
+        self.settings = settings
+        self.engine = engine
+        self.cand_repo = CandidateRepository(db)
+        self.job_repo = JobRepository(db)
+        self.match_repo = MatchingRepository(db)
+
+    def check_idempotency(
+        self,
+        organization_id: uuid.UUID,
+        key: str | None,
+        endpoint: str,
+        payload_dict: dict[str, Any],
+    ) -> tuple[str | None, dict[str, Any] | None]:
+        if not key:
+            return None, None
+        req_hash = hashlib.sha256(json.dumps(payload_dict, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+        existing = self.db.scalar(
+            select(IdempotencyKey).where(
+                IdempotencyKey.organization_id == organization_id,
+                IdempotencyKey.key == key,
+                IdempotencyKey.endpoint == endpoint,
+            )
+        )
+        if existing is not None:
+            if existing.request_hash != req_hash:
+                raise ConflictError("Idempotency-Key reused with a different request payload.")
+            return req_hash, existing.response_body_json
+        return req_hash, None
+
+    def store_idempotency(
+        self,
+        organization_id: uuid.UUID,
+        key: str | None,
+        endpoint: str,
+        request_hash: str | None,
+        status_code: int,
+        response_body: dict[str, Any],
+    ) -> None:
+        if not key or not request_hash:
+            return
+        self.db.add(
+            IdempotencyKey(
+                organization_id=organization_id,
+                key=key,
+                endpoint=endpoint,
+                request_hash=request_hash,
+                response_status=status_code,
+                response_body_json=response_body,
+            )
+        )
+
+    def _log_inference(
+        self,
+        *,
+        organization_id: uuid.UUID,
+        model_name: str,
+        model_version: str,
+        task_type: str,
+        batch_size: int,
+        latency_ms: float,
+        device: str,
+        scores: list[float],
+        status: str = "success",
+    ) -> None:
+        ML_INFERENCE_REQUESTS_TOTAL.labels(
+            model_name=model_name, model_version=model_version, status=status
+        ).inc()
+        ML_INFERENCE_LATENCY_SECONDS.labels(
+            model_name=model_name, model_version=model_version
+        ).observe(latency_ms / 1000.0)
+        ML_INFERENCE_BATCH_SIZE.labels(model_name=model_name).observe(batch_size)
+        for s in scores:
+            ML_PREDICTION_SCORE.labels(model_name=model_name, model_version=model_version).observe(s)
+
+        summary = {
+            "count": len(scores),
+            "mean_score": round(sum(scores) / len(scores), 4) if scores else None,
+            "min_score": round(min(scores), 4) if scores else None,
+            "max_score": round(max(scores), 4) if scores else None,
+            "scores": [round(float(x), 4) for x in scores[:50]],
+        }
+        self.db.add(
+            InferenceLog(
+                organization_id=organization_id,
+                model_name=model_name,
+                model_version=model_version,
+                task_type=task_type,
+                batch_size=batch_size,
+                latency_ms=latency_ms,
+                device=device,
+                status=status,
+                prediction_summary_json=summary,
+            )
+        )
+
+    def score_single_match(
+        self,
+        organization_id: uuid.UUID,
+        actor_user_id: uuid.UUID,
+        *,
+        candidate_id: uuid.UUID,
+        job_id: uuid.UUID,
+        model_version: str | None = None,
+    ) -> MatchingResult:
+        cand = self.cand_repo.get_by_id(organization_id, candidate_id)
+        if cand is None:
+            raise NotFoundError("Candidate not found.")
+        job = self.job_repo.get_by_id(organization_id, job_id)
+        if job is None:
+            raise NotFoundError("Job not found.")
+
+        try:
+            out = self.engine.score_match(
+                orm_candidate_to_payload(cand),
+                orm_job_to_payload(job),
+                model_version=model_version,
+            )
+        except TimeoutError as exc:
+            raise ServiceUnavailableError(str(exc)) from exc
+        except RuntimeError as exc:
+            raise ServiceUnavailableError(str(exc)) from exc
+
+        req_row = MatchingRequest(
+            organization_id=organization_id,
+            requested_by=actor_user_id,
+            job_id=job.id,
+            model_version=out["model_version"],
+            request_type="single",
+            status="completed",
+            candidate_count=1,
+        )
+        self.db.add(req_row)
+        self.db.flush()
+
+        res_row = MatchingResult(
+            organization_id=organization_id,
+            matching_request_id=req_row.id,
+            candidate_id=cand.id,
+            job_id=job.id,
+            model_version=out["model_version"],
+            similarity_score=out["similarity_score"],
+            calibrated_confidence=out["calibrated_confidence"],
+            calibration_target=out["calibration_target"],
+            explanation_json=out["explanation"],
+            latency_ms=out["latency_ms"],
+        )
+        self.db.add(res_row)
+        self._log_inference(
+            organization_id=organization_id,
+            model_name="matching",
+            model_version=out["model_version"],
+            task_type="single_match",
+            batch_size=1,
+            latency_ms=out["latency_ms"],
+            device=str(self.engine.device),
+            scores=[out["calibrated_confidence"]],
+        )
+        self.db.commit()
+        self.db.refresh(res_row)
+        return res_row
+
+    def batch_match(
+        self,
+        organization_id: uuid.UUID,
+        actor_user_id: uuid.UUID,
+        *,
+        job_id: uuid.UUID,
+        candidate_ids: list[uuid.UUID],
+        model_version: str | None = None,
+        async_execution: bool = False,
+    ) -> MatchingRequest:
+        if len(candidate_ids) > self.settings.max_batch_match_items:
+            raise ValidationAppError(
+                f"Batch size exceeds maximum limit of {self.settings.max_batch_match_items}."
+            )
+        job = self.job_repo.get_by_id(organization_id, job_id)
+        if job is None:
+            raise NotFoundError("Job not found.")
+        cands = self.cand_repo.get_many_by_ids(organization_id, candidate_ids, max_items=self.settings.max_batch_match_items)
+        if not cands:
+            raise NotFoundError("No matching candidates found for this organization.")
+
+        if async_execution:
+            from backend.app.workers.tasks import run_batch_matching_task
+
+            req_row = MatchingRequest(
+                organization_id=organization_id,
+                requested_by=actor_user_id,
+                job_id=job.id,
+                model_version=model_version or "active",
+                request_type="batch",
+                status="pending",
+                candidate_count=len(cands),
+            )
+            self.db.add(req_row)
+            self.db.commit()
+            self.db.refresh(req_row)
+
+            task = run_batch_matching_task.delay(
+                str(req_row.id),
+                str(organization_id),
+                str(job.id),
+                [str(c.id) for c in cands],
+                model_version,
+            )
+            req_row.task_id = task.id
+            self.db.commit()
+            loaded = self.match_repo.get_request(organization_id, req_row.id)
+            assert loaded is not None
+            return loaded
+
+        try:
+            batch_out = self.engine.batch_match(
+                [orm_candidate_to_payload(c) for c in cands],
+                orm_job_to_payload(job),
+                model_version=model_version,
+            )
+        except (TimeoutError, RuntimeError) as exc:
+            raise ServiceUnavailableError(str(exc)) from exc
+
+        req_row = MatchingRequest(
+            organization_id=organization_id,
+            requested_by=actor_user_id,
+            job_id=job.id,
+            model_version=batch_out["model_version"],
+            request_type="batch",
+            status="completed",
+            candidate_count=len(cands),
+        )
+        self.db.add(req_row)
+        self.db.flush()
+
+        scores: list[float] = []
+        for item in batch_out["results"]:
+            scores.append(item["calibrated_confidence"])
+            self.db.add(
+                MatchingResult(
+                    organization_id=organization_id,
+                    matching_request_id=req_row.id,
+                    candidate_id=uuid.UUID(item["candidate_id"]),
+                    job_id=job.id,
+                    model_version=item["model_version"],
+                    similarity_score=item["similarity_score"],
+                    calibrated_confidence=item["calibrated_confidence"],
+                    calibration_target=item["calibration_target"],
+                    explanation_json=item["explanation"],
+                    latency_ms=item["latency_ms"],
+                )
+            )
+        self._log_inference(
+            organization_id=organization_id,
+            model_name="matching",
+            model_version=batch_out["model_version"],
+            task_type="batch_match",
+            batch_size=len(cands),
+            latency_ms=batch_out["total_latency_ms"],
+            device=batch_out["device"],
+            scores=scores,
+        )
+        self.db.commit()
+        loaded = self.match_repo.get_request(organization_id, req_row.id)
+        assert loaded is not None
+        return loaded
+
+    def rank_for_job(
+        self,
+        organization_id: uuid.UUID,
+        *,
+        job_id: uuid.UUID,
+        candidate_ids: list[uuid.UUID] | None = None,
+        limit: int = 25,
+        matching_version: str | None = None,
+        ranking_version: str | None = None,
+    ) -> dict[str, Any]:
+        job = self.job_repo.get_by_id(organization_id, job_id)
+        if job is None:
+            raise NotFoundError("Job not found.")
+        bounded_limit = max(1, min(limit, self.settings.max_ranking_candidates))
+        if candidate_ids:
+            cands = self.cand_repo.get_many_by_ids(organization_id, candidate_ids, max_items=bounded_limit)
+        else:
+            cands, _ = self.cand_repo.list_paginated(organization_id, limit=bounded_limit, offset=0)
+
+        if not cands:
+            return {
+                "job_id": job.id,
+                "job_title": job.title,
+                "model_version": ranking_version or "none",
+                "matching_model_version": matching_version or "none",
+                "ranking_mode": "listwise",
+                "latency_ms": 0.0,
+                "ranked_candidates": [],
+            }
+
+        try:
+            rank_out = self.engine.rank_candidates(
+                [orm_candidate_to_payload(c) for c in cands],
+                orm_job_to_payload(job),
+                matching_version=matching_version,
+                ranking_version=ranking_version,
+            )
+        except (TimeoutError, RuntimeError) as exc:
+            raise ServiceUnavailableError(str(exc)) from exc
+
+        cand_by_id = {str(c.id): c for c in cands}
+        enriched: list[dict[str, Any]] = []
+        scores: list[float] = []
+        for item in rank_out["ranked_candidates"]:
+            c_orm = cand_by_id[item["candidate_id"]]
+            scores.append(item["calibrated_confidence"])
+            self.db.add(
+                RankingResult(
+                    organization_id=organization_id,
+                    job_id=job.id,
+                    candidate_id=c_orm.id,
+                    model_version=rank_out["model_version"],
+                    ranking_mode=rank_out["ranking_mode"],
+                    rank_position=item["rank_position"],
+                    ranking_score=item["ranking_score"],
+                    feature_contributions_json=item["feature_contributions"],
+                )
+            )
+            enriched.append(
+                {
+                    "rank_position": item["rank_position"],
+                    "candidate_id": c_orm.id,
+                    "candidate_name": c_orm.full_name,
+                    "current_role": c_orm.current_role,
+                    "ranking_score": item["ranking_score"],
+                    "similarity_score": item["similarity_score"],
+                    "calibrated_confidence": item["calibrated_confidence"],
+                    "feature_contributions": item["feature_contributions"],
+                    "explanation": item["explanation"],
+                }
+            )
+
+        self._log_inference(
+            organization_id=organization_id,
+            model_name="ranking",
+            model_version=rank_out["model_version"],
+            task_type="rank_candidates",
+            batch_size=len(cands),
+            latency_ms=rank_out["latency_ms"],
+            device=rank_out["device"],
+            scores=scores,
+        )
+        self.db.commit()
+
+        return {
+            "job_id": job.id,
+            "job_title": job.title,
+            "model_version": rank_out["model_version"],
+            "matching_model_version": rank_out["matching_model_version"],
+            "ranking_mode": rank_out["ranking_mode"],
+            "latency_ms": rank_out["latency_ms"],
+            "ranked_candidates": enriched,
+        }
+
+    def analyze_skill_gaps(
+        self,
+        organization_id: uuid.UUID,
+        *,
+        candidate_id: uuid.UUID,
+        job_id: uuid.UUID,
+        model_version: str | None = None,
+    ) -> dict[str, Any]:
+        cand = self.cand_repo.get_by_id(organization_id, candidate_id)
+        if cand is None:
+            raise NotFoundError("Candidate not found.")
+        job = self.job_repo.get_by_id(organization_id, job_id)
+        if job is None:
+            raise NotFoundError("Job not found.")
+
+        try:
+            out = self.engine.analyze_skill_gaps(
+                orm_candidate_to_payload(cand),
+                orm_job_to_payload(job),
+                model_version=model_version,
+            )
+        except (TimeoutError, RuntimeError) as exc:
+            raise ServiceUnavailableError(str(exc)) from exc
+
+        rec = Recommendation(
+            organization_id=organization_id,
+            candidate_id=cand.id,
+            job_id=job.id,
+            recommendation_type="skill_gap",
+            model_version=out["model_version"],
+            payload_json=out,
+        )
+        self.db.add(rec)
+        self._log_inference(
+            organization_id=organization_id,
+            model_name="skill_gap",
+            model_version=out["model_version"],
+            task_type="skill_gap",
+            batch_size=1,
+            latency_ms=out["latency_ms"],
+            device=str(self.engine.device),
+            scores=[out["required_skill_coverage"]],
+        )
+        self.db.commit()
+        self.db.refresh(rec)
+        return {**out, "recommendation_id": rec.id, "candidate_id": cand.id, "job_id": job.id}
+
+    def recommend_career_path(
+        self,
+        organization_id: uuid.UUID,
+        *,
+        candidate_id: uuid.UUID,
+        top_k: int = 5,
+        model_version: str | None = None,
+    ) -> dict[str, Any]:
+        cand = self.cand_repo.get_by_id(organization_id, candidate_id)
+        if cand is None:
+            raise NotFoundError("Candidate not found.")
+
+        try:
+            out = self.engine.recommend_career_paths(
+                orm_candidate_to_payload(cand),
+                top_k=top_k,
+                model_version=model_version,
+            )
+        except (TimeoutError, RuntimeError) as exc:
+            raise ServiceUnavailableError(str(exc)) from exc
+
+        rec = Recommendation(
+            organization_id=organization_id,
+            candidate_id=cand.id,
+            job_id=None,
+            recommendation_type="career_path",
+            model_version=out["model_version"],
+            payload_json=out,
+        )
+        self.db.add(rec)
+        top_scores = [r["recommendation_score"] for r in out["recommendations"]]
+        self._log_inference(
+            organization_id=organization_id,
+            model_name="career_path",
+            model_version=out["model_version"],
+            task_type="career_path",
+            batch_size=1,
+            latency_ms=out["latency_ms"],
+            device=str(self.engine.device),
+            scores=top_scores[:1],
+        )
+        self.db.commit()
+        self.db.refresh(rec)
+        return {**out, "recommendation_id": rec.id, "candidate_id": cand.id}

@@ -1,0 +1,164 @@
+"""MLOps observability, model registry management, experiment history, and drift monitoring service."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from sqlalchemy.orm import Session
+
+from backend.app.core.exceptions import NotFoundError, ValidationAppError
+from backend.app.core.telemetry import ML_DRIFT_SCORE
+from backend.app.repositories.talent import AuditRepository, OrganizationRepository
+from ml.inference.engine import InferenceEngine
+from ml.monitoring.drift import run_drift_analysis
+from ml.registry.store import RegistryError
+
+
+class MLOpsService:
+    def __init__(self, db: Session, engine: InferenceEngine) -> None:
+        self.db = db
+        self.engine = engine
+        self.org_repo = OrganizationRepository(db)
+        self.audit = AuditRepository(db)
+
+    def list_models(self, model_name: str | None = None) -> list[dict[str, Any]]:
+        return [rec.to_dict() for rec in self.engine.registry.list_models(model_name)]
+
+    def get_model_detail(self, version_ref: str) -> dict[str, Any]:
+        """Look up model by `<model_name>:<version>` or bare `<version>` (defaults to matching)."""
+        if ":" in version_ref:
+            model_name, version = version_ref.split(":", 1)
+        else:
+            model_name, version = "matching", version_ref
+
+        record = self.engine.registry.get_version(model_name, version)
+        if record is None:
+            raise NotFoundError(f"Model version '{version_ref}' not found.")
+
+        history_path = Path(record.artifact_dir) / "training_history.json"
+        history = json.loads(history_path.read_text(encoding="utf-8")) if history_path.exists() else []
+        return {
+            **record.to_dict(),
+            "training_history": history,
+        }
+
+    def promote_model(
+        self,
+        organization_id: uuid.UUID,
+        actor_user_id: uuid.UUID,
+        *,
+        model_name: str,
+        version: str,
+    ) -> dict[str, Any]:
+        try:
+            rec = self.engine.registry.promote_to_production(model_name, version)
+        except RegistryError as exc:
+            raise ValidationAppError(str(exc)) from exc
+
+        self.audit.record(
+            organization_id=organization_id,
+            actor_user_id=actor_user_id,
+            action="ml.model_promoted",
+            resource_type="model_version",
+            resource_id=f"{model_name}:{version}",
+            metadata={"stage": rec.stage},
+        )
+        self.db.commit()
+        return rec.to_dict()
+
+    def get_ml_metrics_and_drift(self, organization_id: uuid.UUID) -> dict[str, Any]:
+        logs = self.org_repo.list_inference_logs(organization_id=organization_id, limit=200)
+        latencies = [log.latency_ms for log in logs]
+        by_model: dict[str, list[float]] = {}
+        live_matching_scores: list[float] = []
+
+        for log in logs:
+            by_model.setdefault(log.model_name, []).append(log.latency_ms)
+            if log.model_name == "matching":
+                scores = (log.prediction_summary_json or {}).get("scores", [])
+                live_matching_scores.extend(float(s) for s in scores)
+
+        # Compare live matching scores against registered model reference test scores
+        drift_summary: dict[str, Any] | None = None
+        active_matching = self.engine.registry.get_version("matching")
+        if active_matching is not None:
+            ref_scores: list[float] = []
+            art = self.engine._loaded.get((active_matching.model_name, active_matching.version))
+            if art is not None:
+                ref_scores = art.extra.get("reference_scores", [])
+            if ref_scores and len(live_matching_scores) >= 2:
+                report = run_drift_analysis(
+                    model_name="matching",
+                    reference_scores=np.array(ref_scores, dtype=np.float64),
+                    current_scores=np.array(live_matching_scores, dtype=np.float64),
+                )
+                drift_summary = report.to_dict()
+                ML_DRIFT_SCORE.labels(model_name="matching", metric_type="psi").set(
+                    report.prediction_drift.psi
+                )
+            else:
+                drift_summary = {
+                    "model_name": "matching",
+                    "overall_status": "insufficient_live_samples",
+                    "reference_size": len(ref_scores),
+                    "current_size": len(live_matching_scores),
+                    "note": "At least 2 live matching inference samples are required to compute PSI/KS drift.",
+                }
+
+        def _pct(arr: list[float], p: float) -> float:
+            return round(float(np.percentile(arr, p)), 3) if arr else 0.0
+
+        return {
+            "total_inferences_logged": len(logs),
+            "latency_ms": {
+                "p50": _pct(latencies, 50),
+                "p95": _pct(latencies, 95),
+                "p99": _pct(latencies, 99),
+            },
+            "per_model_counts": {k: len(v) for k, v in by_model.items()},
+            "drift_report": drift_summary,
+            "recent_inferences": [
+                {
+                    "id": str(log.id),
+                    "model_name": log.model_name,
+                    "model_version": log.model_version,
+                    "task_type": log.task_type,
+                    "batch_size": log.batch_size,
+                    "latency_ms": round(log.latency_ms, 3),
+                    "device": log.device,
+                    "status": log.status,
+                    "mean_score": (log.prediction_summary_json or {}).get("mean_score"),
+                    "created_at": log.created_at.isoformat(),
+                }
+                for log in logs[:25]
+            ],
+        }
+
+    def list_experiments(self) -> list[dict[str, Any]]:
+        """Return training experiments with full config, dataset lineage, and epoch histories."""
+        records = self.engine.registry.list_models()
+        experiments: list[dict[str, Any]] = []
+        for rec in records:
+            hist_path = Path(rec.artifact_dir) / "training_history.json"
+            history = json.loads(hist_path.read_text(encoding="utf-8")) if hist_path.exists() else []
+            experiments.append(
+                {
+                    "model_name": rec.model_name,
+                    "version": rec.version,
+                    "stage": rec.stage,
+                    "data_origin": rec.data_origin,
+                    "dataset_version": rec.dataset_version,
+                    "git_revision": rec.git_revision,
+                    "seed": rec.seed,
+                    "mlflow_run_id": rec.mlflow_run_id,
+                    "artifact_checksum_sha256": rec.artifact_checksum_sha256,
+                    "registered_at": rec.registered_at,
+                    "metrics": rec.metrics,
+                    "training_history": history,
+                }
+            )
+        return experiments

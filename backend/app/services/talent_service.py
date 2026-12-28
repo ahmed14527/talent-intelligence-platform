@@ -1,0 +1,491 @@
+"""Candidate and Job management services with taxonomy normalization, optimistic locking, and secure resume upload."""
+
+from __future__ import annotations
+
+import uuid
+from pathlib import Path
+
+from sqlalchemy.orm import Session
+
+from backend.app.core.config import Settings
+from backend.app.core.exceptions import ConflictError, NotFoundError, ValidationAppError
+from backend.app.core.security import MalwareScanner, validate_upload_magic_bytes
+from backend.app.models import (
+    Candidate,
+    CandidateEducation,
+    CandidateExperience,
+    CandidateSkill,
+    Job,
+    JobRequirement,
+)
+from backend.app.repositories.talent import AuditRepository, CandidateRepository, JobRepository
+from backend.app.schemas.talent import (
+    CandidateCreate,
+    CandidateUpdate,
+    JobCreate,
+    JobUpdate,
+    ResumeUploadResponse,
+)
+from ml.datasets.taxonomy import get_taxonomy
+from ml.preprocessing.resume_parser import extract_text_from_bytes, parse_resume_text
+from ml.preprocessing.text import sanitize_untrusted_text
+
+
+class CandidateService:
+    def __init__(self, db: Session, settings: Settings) -> None:
+        self.db = db
+        self.settings = settings
+        self.repo = CandidateRepository(db)
+        self.audit = AuditRepository(db)
+        self.taxonomy = get_taxonomy()
+        self.scanner = MalwareScanner()
+
+    def create(
+        self,
+        organization_id: uuid.UUID,
+        actor_user_id: uuid.UUID,
+        payload: CandidateCreate,
+    ) -> Candidate:
+        clean_summary, flags = sanitize_untrusted_text(payload.summary)
+        cand = Candidate(
+            organization_id=organization_id,
+            full_name=payload.full_name.strip(),
+            email=str(payload.email).lower() if payload.email else None,
+            phone=payload.phone,
+            location=payload.location,
+            headline=payload.headline,
+            current_role=payload.current_role,
+            years_experience=payload.years_experience,
+            summary=clean_summary,
+            certifications_json=payload.certifications,
+            parsed_metadata_json={"prompt_injection_flags": flags} if flags else {},
+            data_origin=payload.data_origin,
+            created_by=actor_user_id,
+        )
+        self.db.add(cand)
+        self.db.flush()
+
+        seen_skills: set[str] = set()
+        for sk in payload.skills:
+            norm, tax_id = self.taxonomy.normalize_skill(sk.raw_name)
+            if norm in seen_skills:
+                continue
+            seen_skills.add(norm)
+            self.db.add(
+                CandidateSkill(
+                    candidate_id=cand.id,
+                    organization_id=organization_id,
+                    raw_name=sk.raw_name.strip(),
+                    normalized_name=norm,
+                    taxonomy_id=tax_id,
+                    proficiency=sk.proficiency,
+                    years_experience=sk.years_experience,
+                )
+            )
+
+        for exp in payload.experiences:
+            self.db.add(
+                CandidateExperience(
+                    candidate_id=cand.id,
+                    organization_id=organization_id,
+                    **exp.model_dump(),
+                )
+            )
+        for edu in payload.education:
+            self.db.add(
+                CandidateEducation(
+                    candidate_id=cand.id,
+                    organization_id=organization_id,
+                    **edu.model_dump(),
+                )
+            )
+
+        self.audit.record(
+            organization_id=organization_id,
+            actor_user_id=actor_user_id,
+            action="candidate.create",
+            resource_type="candidate",
+            resource_id=str(cand.id),
+            metadata={"skills_count": len(seen_skills), "data_origin": payload.data_origin},
+        )
+        self.db.commit()
+        loaded = self.repo.get_by_id(organization_id, cand.id)
+        assert loaded is not None
+        return loaded
+
+    def get(self, organization_id: uuid.UUID, candidate_id: uuid.UUID) -> Candidate:
+        cand = self.repo.get_by_id(organization_id, candidate_id)
+        if cand is None:
+            raise NotFoundError("Candidate not found.")
+        return cand
+
+    def list(
+        self,
+        organization_id: uuid.UUID,
+        *,
+        limit: int = 20,
+        offset: int = 0,
+        search: str | None = None,
+        min_experience: float | None = None,
+    ) -> tuple[list[Candidate], int]:
+        bounded_limit = max(1, min(limit, self.settings.max_page_size))
+        return self.repo.list_paginated(
+            organization_id,
+            limit=bounded_limit,
+            offset=max(0, offset),
+            search=search,
+            min_experience=min_experience,
+        )
+
+    def update(
+        self,
+        organization_id: uuid.UUID,
+        actor_user_id: uuid.UUID,
+        candidate_id: uuid.UUID,
+        payload: CandidateUpdate,
+    ) -> Candidate:
+        cand = self.get(organization_id, candidate_id)
+        if payload.expected_version is not None and payload.expected_version != cand.version:
+            raise ConflictError(
+                f"Concurrent modification detected: expected version {payload.expected_version}, "
+                f"current version is {cand.version}."
+            )
+
+        data = payload.model_dump(exclude_unset=True, exclude={"skills", "certifications", "expected_version"})
+        if "summary" in data and data["summary"] is not None:
+            data["summary"], _ = sanitize_untrusted_text(data["summary"])
+        for field, value in data.items():
+            setattr(cand, field, value)
+        if payload.certifications is not None:
+            cand.certifications_json = payload.certifications
+
+        if payload.skills is not None:
+            cand.skills.clear()
+            self.db.flush()
+            seen: set[str] = set()
+            for sk in payload.skills:
+                norm, tax_id = self.taxonomy.normalize_skill(sk.raw_name)
+                if norm in seen:
+                    continue
+                seen.add(norm)
+                cand.skills.append(
+                    CandidateSkill(
+                        candidate_id=cand.id,
+                        organization_id=organization_id,
+                        raw_name=sk.raw_name.strip(),
+                        normalized_name=norm,
+                        taxonomy_id=tax_id,
+                        proficiency=sk.proficiency,
+                        years_experience=sk.years_experience,
+                    )
+                )
+
+        cand.version += 1
+        self.audit.record(
+            organization_id=organization_id,
+            actor_user_id=actor_user_id,
+            action="candidate.update",
+            resource_type="candidate",
+            resource_id=str(cand.id),
+            metadata={"new_version": cand.version},
+        )
+        self.db.commit()
+        return self.get(organization_id, candidate_id)
+
+    def upload_resume(
+        self,
+        organization_id: uuid.UUID,
+        actor_user_id: uuid.UUID,
+        candidate_id: uuid.UUID,
+        *,
+        filename: str,
+        content: bytes,
+    ) -> ResumeUploadResponse:
+        cand = self.get(organization_id, candidate_id)
+
+        if len(content) == 0:
+            raise ValidationAppError("Uploaded resume file is empty.")
+        if len(content) > self.settings.max_upload_size_bytes:
+            raise ValidationAppError(
+                f"File exceeds maximum allowed size of {self.settings.max_upload_size_bytes} bytes."
+            )
+
+        safe_name = Path(filename).name
+        ext = Path(safe_name).suffix.lower()
+        if ext not in self.settings.allowed_upload_extensions_set:
+            raise ValidationAppError(
+                f"File extension '{ext}' is not allowed. Allowed: {sorted(self.settings.allowed_upload_extensions_set)}"
+            )
+        if not validate_upload_magic_bytes(content, ext):
+            raise ValidationAppError(
+                f"File content signature does not match declared extension '{ext}'."
+            )
+
+        is_clean, scan_reason = self.scanner.scan_bytes(content, safe_name)
+        if not is_clean:
+            self.audit.record(
+                organization_id=organization_id,
+                actor_user_id=actor_user_id,
+                action="candidate.resume_malware_blocked",
+                resource_type="candidate",
+                resource_id=str(cand.id),
+                metadata={"reason": scan_reason, "extension": ext},
+            )
+            self.db.commit()
+            raise ValidationAppError(f"Upload rejected by security scanner: {scan_reason}")
+
+        raw_text = extract_text_from_bytes(content, ext)
+        parsed = parse_resume_text(raw_text, self.taxonomy)
+
+        # Persist file using opaque UUID path (prevents path traversal)
+        org_upload_dir = self.settings.upload_storage_dir / str(organization_id)
+        org_upload_dir.mkdir(parents=True, exist_ok=True)
+        stored_path = org_upload_dir / f"{cand.id}_{uuid.uuid4().hex[:8]}{ext}"
+        stored_path.write_bytes(content)
+
+        cand.resume_filename = safe_name[:255]
+        cand.resume_storage_path = str(stored_path)
+        cand.raw_resume_text = parsed.sanitized_text
+        if not cand.summary and parsed.summary_excerpt:
+            cand.summary = parsed.summary_excerpt
+        if cand.years_experience == 0.0 and parsed.estimated_years_experience > 0:
+            cand.years_experience = parsed.estimated_years_experience
+
+        cand.parsed_metadata_json = {
+            "detected_education": parsed.detected_education,
+            "estimated_years_experience": parsed.estimated_years_experience,
+            "extracted_skills_count": len(parsed.extracted_skills),
+            "prompt_injection_flags": parsed.prompt_injection_flags,
+        }
+
+        existing_norms = {sk.normalized_name for sk in cand.skills}
+        added_skills = 0
+        for item in parsed.extracted_skills:
+            norm = item["canonical_name"]
+            if norm not in existing_norms:
+                existing_norms.add(norm)
+                cand.skills.append(
+                    CandidateSkill(
+                        candidate_id=cand.id,
+                        organization_id=organization_id,
+                        raw_name=norm,
+                        normalized_name=norm,
+                        taxonomy_id=item["taxonomy_id"],
+                        proficiency="intermediate",
+                        years_experience=max(1.0, parsed.estimated_years_experience * 0.5),
+                    )
+                )
+                added_skills += 1
+
+        cand.version += 1
+        self.audit.record(
+            organization_id=organization_id,
+            actor_user_id=actor_user_id,
+            action="candidate.resume_uploaded",
+            resource_type="candidate",
+            resource_id=str(cand.id),
+            metadata={
+                "extension": ext,
+                "size_bytes": len(content),
+                "extracted_skills": len(parsed.extracted_skills),
+                "added_skills": added_skills,
+                "prompt_injection_detected": len(parsed.prompt_injection_flags) > 0,
+            },
+        )
+        self.db.commit()
+
+        return ResumeUploadResponse(
+            candidate_id=cand.id,
+            filename=safe_name,
+            extracted_skills_count=len(parsed.extracted_skills),
+            estimated_years_experience=parsed.estimated_years_experience,
+            detected_education=parsed.detected_education,
+            security_warnings=[
+                "Suspicious instruction-override pattern filtered from uploaded document."
+            ]
+            if parsed.prompt_injection_flags
+            else [],
+            status="parsed",
+        )
+
+    def anonymize_or_delete(
+        self,
+        organization_id: uuid.UUID,
+        actor_user_id: uuid.UUID,
+        candidate_id: uuid.UUID,
+        *,
+        hard_delete: bool = False,
+    ) -> None:
+        cand = self.get(organization_id, candidate_id)
+        if cand.resume_storage_path:
+            p = Path(cand.resume_storage_path)
+            if p.exists():
+                p.unlink(missing_ok=True)
+        if hard_delete:
+            self.db.delete(cand)
+            action = "candidate.hard_delete"
+        else:
+            cand.full_name = f"Anonymized Candidate {str(cand.id)[:8]}"
+            cand.email = None
+            cand.phone = None
+            cand.raw_resume_text = None
+            cand.resume_filename = None
+            cand.resume_storage_path = None
+            cand.is_anonymized = True
+            cand.version += 1
+            action = "candidate.anonymize"
+
+        self.audit.record(
+            organization_id=organization_id,
+            actor_user_id=actor_user_id,
+            action=action,
+            resource_type="candidate",
+            resource_id=str(candidate_id),
+        )
+        self.db.commit()
+
+
+class JobService:
+    def __init__(self, db: Session, settings: Settings) -> None:
+        self.db = db
+        self.settings = settings
+        self.repo = JobRepository(db)
+        self.audit = AuditRepository(db)
+        self.taxonomy = get_taxonomy()
+
+    def create(
+        self,
+        organization_id: uuid.UUID,
+        actor_user_id: uuid.UUID,
+        payload: JobCreate,
+    ) -> Job:
+        clean_desc, _ = sanitize_untrusted_text(payload.description)
+        clean_resp, _ = sanitize_untrusted_text(payload.responsibilities)
+        job = Job(
+            organization_id=organization_id,
+            title=payload.title.strip(),
+            department=payload.department,
+            location=payload.location,
+            employment_type=payload.employment_type,
+            seniority_level=payload.seniority_level,
+            min_experience_years=payload.min_experience_years,
+            max_experience_years=payload.max_experience_years,
+            education_requirement=payload.education_requirement,
+            description=clean_desc,
+            responsibilities=clean_resp,
+            status=payload.status,
+            data_origin=payload.data_origin,
+            created_by=actor_user_id,
+        )
+        self.db.add(job)
+        self.db.flush()
+
+        seen: set[str] = set()
+        for req in payload.requirements:
+            norm, tax_id = self.taxonomy.normalize_skill(req.raw_skill)
+            if norm in seen:
+                continue
+            seen.add(norm)
+            self.db.add(
+                JobRequirement(
+                    job_id=job.id,
+                    organization_id=organization_id,
+                    raw_skill=req.raw_skill.strip(),
+                    normalized_skill=norm,
+                    taxonomy_id=tax_id,
+                    requirement_type=req.requirement_type,
+                    weight=req.weight,
+                    min_years=req.min_years,
+                )
+            )
+
+        self.audit.record(
+            organization_id=organization_id,
+            actor_user_id=actor_user_id,
+            action="job.create",
+            resource_type="job",
+            resource_id=str(job.id),
+            metadata={"requirements_count": len(seen)},
+        )
+        self.db.commit()
+        return self.get(organization_id, job.id)
+
+    def get(self, organization_id: uuid.UUID, job_id: uuid.UUID) -> Job:
+        job = self.repo.get_by_id(organization_id, job_id)
+        if job is None:
+            raise NotFoundError("Job not found.")
+        return job
+
+    def list(
+        self,
+        organization_id: uuid.UUID,
+        *,
+        limit: int = 20,
+        offset: int = 0,
+        search: str | None = None,
+        status: str | None = None,
+    ) -> tuple[list[Job], int]:
+        bounded_limit = max(1, min(limit, self.settings.max_page_size))
+        return self.repo.list_paginated(
+            organization_id,
+            limit=bounded_limit,
+            offset=max(0, offset),
+            search=search,
+            status=status,
+        )
+
+    def update(
+        self,
+        organization_id: uuid.UUID,
+        actor_user_id: uuid.UUID,
+        job_id: uuid.UUID,
+        payload: JobUpdate,
+    ) -> Job:
+        job = self.get(organization_id, job_id)
+        if payload.expected_version is not None and payload.expected_version != job.version:
+            raise ConflictError(
+                f"Concurrent modification detected: expected version {payload.expected_version}, "
+                f"current version is {job.version}."
+            )
+
+        data = payload.model_dump(exclude_unset=True, exclude={"requirements", "expected_version"})
+        if "description" in data and data["description"] is not None:
+            data["description"], _ = sanitize_untrusted_text(data["description"])
+        if "responsibilities" in data and data["responsibilities"] is not None:
+            data["responsibilities"], _ = sanitize_untrusted_text(data["responsibilities"])
+        for field, value in data.items():
+            setattr(job, field, value)
+
+        if payload.requirements is not None:
+            job.requirements.clear()
+            self.db.flush()
+            seen: set[str] = set()
+            for req in payload.requirements:
+                norm, tax_id = self.taxonomy.normalize_skill(req.raw_skill)
+                if norm in seen:
+                    continue
+                seen.add(norm)
+                job.requirements.append(
+                    JobRequirement(
+                        job_id=job.id,
+                        organization_id=organization_id,
+                        raw_skill=req.raw_skill.strip(),
+                        normalized_skill=norm,
+                        taxonomy_id=tax_id,
+                        requirement_type=req.requirement_type,
+                        weight=req.weight,
+                        min_years=req.min_years,
+                    )
+                )
+
+        job.version += 1
+        self.audit.record(
+            organization_id=organization_id,
+            actor_user_id=actor_user_id,
+            action="job.update",
+            resource_type="job",
+            resource_id=str(job.id),
+            metadata={"new_version": job.version},
+        )
+        self.db.commit()
+        return self.get(organization_id, job_id)
