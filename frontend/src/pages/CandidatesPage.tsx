@@ -40,7 +40,7 @@ export const CandidatesPage: React.FC = () => {
           years_experience: Number(years) || 0,
           summary,
           skills: skillsCsv
-            .split(',')
+            .split(/[,;\n•]+/)
             .map((s) => s.trim())
             .filter(Boolean)
             .map((raw_name) => ({ raw_name })),

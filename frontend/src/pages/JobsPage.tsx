@@ -41,12 +41,12 @@ export const JobsPage: React.FC = () => {
           description,
           requirements: [
             ...reqSkills
-              .split(',')
+              .split(/[,;\n•]+/)
               .map((s) => s.trim())
               .filter(Boolean)
               .map((raw_skill) => ({ raw_skill, requirement_type: 'required', weight: 1.5 })),
             ...prefSkills
-              .split(',')
+              .split(/[,;\n•]+/)
               .map((s) => s.trim())
               .filter(Boolean)
               .map((raw_skill) => ({ raw_skill, requirement_type: 'preferred', weight: 0.8 })),
