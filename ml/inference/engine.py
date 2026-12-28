@@ -192,7 +192,11 @@ class InferenceEngine:
                 m_cfg = MatchingModelConfig(**cfg_dict)
                 model: torch.nn.Module = DualEncoderMatchingModel(m_cfg)
                 tok_path = Path(record.artifact_dir) / "tokenizer.json"
-                tokenizer = TalentTokenizer.load(tok_path, max_length=m_cfg.max_length)
+                tokenizer = TalentTokenizer.load(
+                    tok_path,
+                    max_length=m_cfg.max_length,
+                    expected_sha256=record.tokenizer_checksum_sha256,
+                )
             elif model_name == "ranking":
                 cfg_dict = {
                     **cfg_dict,
