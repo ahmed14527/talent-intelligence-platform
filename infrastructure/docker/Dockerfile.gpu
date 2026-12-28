@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
-# GPU-enabled ML training and online inference image (CUDA 12.4 runtime on Ubuntu 24.04 with native Python 3.12)
-FROM nvidia/cuda:12.4.1-runtime-ubuntu24.04 AS builder
+# GPU-enabled ML training and online inference image (CUDA 12.6 runtime on Ubuntu 24.04 with native Python 3.12)
+FROM nvidia/cuda:12.6.3-runtime-ubuntu24.04 AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -21,10 +21,10 @@ COPY data/taxonomy ./data/taxonomy
 
 RUN python3.12 -m venv /opt/venv \
     && /opt/venv/bin/pip install --upgrade pip \
-    && /opt/venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cu124 \
+    && /opt/venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cu126 \
     && /opt/venv/bin/pip install .
 
-FROM nvidia/cuda:12.4.1-runtime-ubuntu24.04 AS runtime
+FROM nvidia/cuda:12.6.3-runtime-ubuntu24.04 AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
