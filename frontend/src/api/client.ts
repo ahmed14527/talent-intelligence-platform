@@ -13,7 +13,7 @@ const NON_REFRESHABLE_AUTH_PATHS = ['/auth/login', '/auth/register', '/auth/refr
 let inflightRefresh: Promise<boolean> | null = null;
 let authSessionEpoch = 0;
 
-function broadcastAuthEvent(type: 'refreshed' | 'cleared'): void {
+export function broadcastAuthEvent(type: 'refreshed' | 'cleared' | 'switched'): void {
   try {
     if (typeof BroadcastChannel !== 'undefined') {
       const ch = new BroadcastChannel(AUTH_CHANNEL_NAME);
@@ -39,9 +39,15 @@ export function getRefreshToken(): string | null {
   return localStorage.getItem(REFRESH_KEY);
 }
 
-export function setTokens(pair: Pick<TokenPairResponse, 'access_token' | 'refresh_token'>): void {
+export function setTokens(
+  pair: Pick<TokenPairResponse, 'access_token' | 'refresh_token'>,
+  broadcastType?: 'refreshed' | 'switched'
+): void {
   localStorage.setItem(ACCESS_KEY, pair.access_token);
   localStorage.setItem(REFRESH_KEY, pair.refresh_token);
+  if (broadcastType) {
+    broadcastAuthEvent(broadcastType);
+  }
 }
 
 export function clearTokens(): void {
@@ -71,17 +77,25 @@ function isNonRefreshableAuthPath(path: string): boolean {
   return NON_REFRESHABLE_AUTH_PATHS.some((p) => path === p || path.startsWith(`${p}?`));
 }
 
-async function executeRefreshLocked(initialRefreshToken: string, startEpoch: number): Promise<boolean> {
+async function executeRefreshLocked(
+  initialRefreshToken: string,
+  failedAccessToken: string | null,
+  startEpoch: number
+): Promise<boolean> {
   // Re-check storage after acquiring cross-tab lock: another tab may already have rotated the token
   if (authSessionEpoch !== startEpoch) {
     return false;
   }
   const currentRefresh = getRefreshToken();
+  const currentAccess = getAccessToken();
   if (!currentRefresh) {
     return false;
   }
-  if (currentRefresh !== initialRefreshToken && getAccessToken()) {
-    // Another tab already completed rotation safely
+  if (
+    currentAccess &&
+    ((failedAccessToken && currentAccess !== failedAccessToken) || currentRefresh !== initialRefreshToken)
+  ) {
+    // Another tab already completed rotation safely (even if it finished before our 401 returned)
     return true;
   }
 
@@ -112,7 +126,7 @@ async function executeRefreshLocked(initialRefreshToken: string, startEpoch: num
   }
 }
 
-async function tryRefreshToken(): Promise<boolean> {
+async function tryRefreshToken(failedAccessToken: string | null): Promise<boolean> {
   if (inflightRefresh) {
     return inflightRefresh;
   }
@@ -127,10 +141,10 @@ async function tryRefreshToken(): Promise<boolean> {
     const navLocks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
     if (navLocks && typeof navLocks.request === 'function') {
       return navLocks.request(AUTH_REFRESH_LOCK_NAME, async () =>
-        executeRefreshLocked(initialRefresh, startEpoch)
+        executeRefreshLocked(initialRefresh, failedAccessToken, startEpoch)
       );
     }
-    return executeRefreshLocked(initialRefresh, startEpoch);
+    return executeRefreshLocked(initialRefresh, failedAccessToken, startEpoch);
   };
 
   inflightRefresh = runner().finally(() => {
@@ -161,7 +175,7 @@ export async function apiRequest<T>(
     !isNonRefreshableAuthPath(path) &&
     getRefreshToken()
   ) {
-    const refreshed = await tryRefreshToken();
+    const refreshed = await tryRefreshToken(token);
     if (refreshed) {
       // Retry each original request AT MOST ONCE (retryOnAuth = false)
       return apiRequest<T>(path, options, false);

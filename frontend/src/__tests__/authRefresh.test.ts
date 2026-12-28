@@ -26,6 +26,10 @@ describe('F-07 Single-Flight JWT Refresh & Cross-Tab Coordination', () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+    Object.defineProperty(navigator, 'locks', {
+      configurable: true,
+      value: undefined,
+    });
   });
 
   it('deduplicates 10 concurrent 401 responses into exactly one refresh request', async () => {
@@ -196,5 +200,31 @@ describe('F-07 Single-Flight JWT Refresh & Cross-Tab Coordination', () => {
     expect(refreshCalls).toBe(0);
     expect(res.ok).toBe(true);
     expect(res.token).toBe('Bearer rotated-by-tab-2');
+  });
+
+  it('skips redundant refresh when another tab rotated tokens before a staggered 401 returned', async () => {
+    setTokens({ access_token: 'expired-access', refresh_token: 'refresh-1' });
+
+    let refreshCalls = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/auth/refresh')) {
+        refreshCalls += 1;
+        return jsonResponse({ access_token: 'redundant-should-not-happen', refresh_token: 'refresh-3' });
+      }
+      const auth = new Headers(init?.headers).get('Authorization');
+      if (auth === 'Bearer expired-access') {
+        // While this request was in-flight, another tab ALREADY rotated both tokens in localStorage
+        setTokens({ access_token: 'already-fresh-access', refresh_token: 'refresh-2' });
+        return jsonResponse({ error: { message: 'Expired' } }, 401);
+      }
+      return jsonResponse({ ok: true, token: auth }, 200);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await apiRequest<{ ok: boolean; token: string }>('/candidates');
+    expect(refreshCalls).toBe(0);
+    expect(res.ok).toBe(true);
+    expect(res.token).toBe('Bearer already-fresh-access');
   });
 });

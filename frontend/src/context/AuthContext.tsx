@@ -59,6 +59,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       channel.onmessage = (evt: MessageEvent<{ type?: string }>) => {
         if (evt.data?.type === 'cleared') {
           setUser(null);
+        } else if (evt.data?.type === 'switched') {
+          void loadMe();
         }
       };
     }
@@ -75,7 +77,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       { method: 'POST', body: JSON.stringify({ email, password }) },
       false
     );
-    setTokens(pair);
+    setTokens(pair, 'switched');
     await loadMe();
   };
 
@@ -90,7 +92,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       { method: 'POST', body: JSON.stringify(payload) },
       false
     );
-    setTokens(pair);
+    setTokens(pair, 'switched');
     await loadMe();
   };
 
