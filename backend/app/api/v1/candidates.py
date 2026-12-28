@@ -85,14 +85,15 @@ def update_candidate(
 
 
 @router.post("/{candidate_id}/resume", response_model=ResumeUploadResponse)
-async def upload_resume(
+def upload_resume(
     candidate_id: uuid.UUID,
     file: UploadFile = File(...),
     auth: AuthContext = Depends(require_permission(Permission.CANDIDATES_WRITE)),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> ResumeUploadResponse:
-    content = await file.read(settings.max_upload_size_bytes + 1)
+    # Sync handler: scanning and parsing are blocking and must not stall the event loop
+    content = file.file.read(settings.max_upload_size_bytes + 1)
     return CandidateService(db, settings).upload_resume(
         auth.organization_id,
         auth.user_id,

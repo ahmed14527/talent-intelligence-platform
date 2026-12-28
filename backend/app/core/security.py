@@ -3,24 +3,22 @@
 from __future__ import annotations
 
 import hashlib
-import hmac
 import secrets
 import socket
 import struct
 import threading
-import time
-from collections import defaultdict, deque
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from functools import lru_cache
 from typing import Any, Literal
 
 import jwt
 from argon2 import PasswordHasher
-from argon2.exceptions import VerifyMismatchError
+from argon2.exceptions import InvalidHashError, VerificationError
 
 from backend.app.core.config import Settings
-from backend.app.core.exceptions import AuthenticationError, AuthorizationError, RateLimitError
+from backend.app.core.exceptions import AuthenticationError, AuthorizationError
 
 _password_hasher = PasswordHasher(
     time_cost=2,
@@ -29,6 +27,9 @@ _password_hasher = PasswordHasher(
     hash_len=32,
     salt_len=16,
 )
+# Each Argon2id call allocates 64 MiB. Bounding concurrency keeps a login burst from turning
+# the request threadpool into gigabytes of simultaneous allocations.
+_password_hash_slots = threading.BoundedSemaphore(4)
 
 
 class Role(StrEnum):
@@ -220,17 +221,27 @@ def generate_invitation_token() -> tuple[str, str]:
 
 def hash_password(plain_password: str) -> str:
     """Hash a plaintext password using Argon2id."""
-    return _password_hasher.hash(plain_password)
+    with _password_hash_slots:
+        return _password_hasher.hash(plain_password)
 
 
 def verify_password(plain_password: str, password_hash: str) -> bool:
     """Constant-time verification of a password against its Argon2id hash."""
     try:
-        return _password_hasher.verify(password_hash, plain_password)
-    except VerifyMismatchError:
+        with _password_hash_slots:
+            return _password_hasher.verify(password_hash, plain_password)
+    except (VerificationError, InvalidHashError):
         return False
-    except Exception:
-        return False
+
+
+@lru_cache(maxsize=1)
+def _dummy_password_hash() -> str:
+    return _password_hasher.hash(secrets.token_urlsafe(32))
+
+
+def verify_dummy_password(plain_password: str) -> None:
+    """Spend the same time as a real verification so unknown accounts are not distinguishable."""
+    verify_password(plain_password, _dummy_password_hash())
 
 
 def create_access_token(
@@ -289,38 +300,6 @@ def generate_refresh_token() -> tuple[str, str]:
 def hash_token(raw_token: str) -> str:
     """Hash opaque tokens with SHA-256 for safe database persistence."""
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
-
-
-def constant_time_equals(a: str, b: str) -> bool:
-    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
-
-
-class SlidingWindowRateLimiter:
-    """Thread-safe in-memory sliding-window rate limiter with Redis-compatible interface."""
-
-    def __init__(self, max_requests: int = 120, window_seconds: int = 60) -> None:
-        self.max_requests = max_requests
-        self.window_seconds = window_seconds
-        self._lock = threading.Lock()
-        self._buckets: dict[str, deque[float]] = defaultdict(deque)
-
-    def check(self, key: str) -> None:
-        now = time.monotonic()
-        cutoff = now - self.window_seconds
-        with self._lock:
-            bucket = self._buckets[key]
-            while bucket and bucket[0] <= cutoff:
-                bucket.popleft()
-            if len(bucket) >= self.max_requests:
-                raise RateLimitError(
-                    "Rate limit exceeded. Please retry later.",
-                    details={"window_seconds": self.window_seconds, "limit": self.max_requests},
-                )
-            bucket.append(now)
-
-    def reset(self) -> None:
-        with self._lock:
-            self._buckets.clear()
 
 
 @dataclass(frozen=True)

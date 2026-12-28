@@ -21,17 +21,23 @@ from backend.app.models import (
     MatchingResult,
     Membership,
     Organization,
-    RankingResult,
-    Recommendation,
     User,
 )
+
+
+def _like_pattern(term: str) -> str:
+    """Match the search term literally: `%` and `_` typed by a user are not wildcards."""
+    escaped = term.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
 
 
 class CandidateRepository:
     def __init__(self, db: Session) -> None:
         self.db = db
 
-    def get_by_id(self, organization_id: uuid.UUID, candidate_id: uuid.UUID) -> Candidate | None:
+    def get_by_id(
+        self, organization_id: uuid.UUID, candidate_id: uuid.UUID, *, for_update: bool = False
+    ) -> Candidate | None:
         stmt = (
             select(Candidate)
             .options(
@@ -41,6 +47,8 @@ class CandidateRepository:
             )
             .where(Candidate.organization_id == organization_id, Candidate.id == candidate_id)
         )
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         return self.db.scalars(stmt).first()
 
     def get_many_by_ids(
@@ -68,16 +76,19 @@ class CandidateRepository:
         offset: int = 0,
         search: str | None = None,
         min_experience: float | None = None,
+        exclude_anonymized: bool = False,
     ) -> tuple[list[Candidate], int]:
         filters = [Candidate.organization_id == organization_id]
+        if exclude_anonymized:
+            filters.append(Candidate.is_anonymized.is_(False))
         if search:
-            like = f"%{search.strip()}%"
+            like = _like_pattern(search)
             filters.append(
                 or_(
-                    Candidate.full_name.ilike(like),
-                    Candidate.current_role.ilike(like),
-                    Candidate.headline.ilike(like),
-                    Candidate.summary.ilike(like),
+                    Candidate.full_name.ilike(like, escape="\\"),
+                    Candidate.current_role.ilike(like, escape="\\"),
+                    Candidate.headline.ilike(like, escape="\\"),
+                    Candidate.summary.ilike(like, escape="\\"),
                 )
             )
         if min_experience is not None:
@@ -92,7 +103,7 @@ class CandidateRepository:
                 selectinload(Candidate.education),
             )
             .where(*filters)
-            .order_by(Candidate.created_at.desc())
+            .order_by(Candidate.created_at.desc(), Candidate.id.desc())
             .limit(limit)
             .offset(offset)
         )
@@ -122,12 +133,12 @@ class JobRepository:
     ) -> tuple[list[Job], int]:
         filters = [Job.organization_id == organization_id]
         if search:
-            like = f"%{search.strip()}%"
+            like = _like_pattern(search)
             filters.append(
                 or_(
-                    Job.title.ilike(like),
-                    Job.department.ilike(like),
-                    Job.description.ilike(like),
+                    Job.title.ilike(like, escape="\\"),
+                    Job.department.ilike(like, escape="\\"),
+                    Job.description.ilike(like, escape="\\"),
                 )
             )
         if status:
@@ -138,7 +149,7 @@ class JobRepository:
             select(Job)
             .options(selectinload(Job.requirements))
             .where(*filters)
-            .order_by(Job.created_at.desc())
+            .order_by(Job.created_at.desc(), Job.id.desc())
             .limit(limit)
             .offset(offset)
         )
@@ -172,22 +183,11 @@ class MatchingRepository:
         stmt = (
             select(MatchingResult)
             .where(*filters)
-            .order_by(MatchingResult.created_at.desc())
+            .order_by(MatchingResult.created_at.desc(), MatchingResult.id.desc())
             .limit(limit)
             .offset(offset)
         )
         return list(self.db.scalars(stmt).all()), total
-
-    def list_rankings(
-        self, organization_id: uuid.UUID, job_id: uuid.UUID, limit: int = 50
-    ) -> list[RankingResult]:
-        stmt = (
-            select(RankingResult)
-            .where(RankingResult.organization_id == organization_id, RankingResult.job_id == job_id)
-            .order_by(RankingResult.created_at.desc(), RankingResult.rank_position.asc())
-            .limit(limit)
-        )
-        return list(self.db.scalars(stmt).all())
 
 
 class AuditRepository:
@@ -221,7 +221,7 @@ class AuditRepository:
         stmt = (
             select(AuditEvent)
             .where(AuditEvent.organization_id == organization_id)
-            .order_by(AuditEvent.created_at.desc())
+            .order_by(AuditEvent.created_at.desc(), AuditEvent.id.desc())
             .limit(min(limit, 100))
         )
         return list(self.db.scalars(stmt).all())
@@ -285,7 +285,7 @@ class OrganizationRepository:
             self.db.scalars(
                 select(MatchingResult)
                 .where(MatchingResult.organization_id == organization_id)
-                .order_by(MatchingResult.created_at.desc())
+                .order_by(MatchingResult.created_at.desc(), MatchingResult.id.desc())
                 .limit(10)
             ).all()
         )
@@ -302,21 +302,7 @@ class OrganizationRepository:
     def list_inference_logs(
         self, organization_id: uuid.UUID | None = None, limit: int = 100
     ) -> list[InferenceLog]:
-        stmt = select(InferenceLog).order_by(InferenceLog.created_at.desc()).limit(min(limit, 200))
+        stmt = select(InferenceLog).order_by(InferenceLog.created_at.desc(), InferenceLog.id.desc()).limit(min(limit, 200))
         if organization_id is not None:
             stmt = stmt.where(InferenceLog.organization_id == organization_id)
-        return list(self.db.scalars(stmt).all())
-
-    def list_recommendations(
-        self, organization_id: uuid.UUID, candidate_id: uuid.UUID | None = None, limit: int = 30
-    ) -> list[Recommendation]:
-        filters = [Recommendation.organization_id == organization_id]
-        if candidate_id:
-            filters.append(Recommendation.candidate_id == candidate_id)
-        stmt = (
-            select(Recommendation)
-            .where(*filters)
-            .order_by(Recommendation.created_at.desc())
-            .limit(min(limit, 100))
-        )
         return list(self.db.scalars(stmt).all())

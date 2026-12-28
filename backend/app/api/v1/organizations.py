@@ -7,7 +7,13 @@ import uuid
 from fastapi import APIRouter, Depends, Query, Request, status
 from sqlalchemy.orm import Session
 
-from backend.app.api.deps import AuthContext, get_current_auth, get_inference_engine, require_permission
+from backend.app.api.deps import (
+    AuthContext,
+    get_client_ip,
+    get_current_auth,
+    get_inference_engine,
+    require_permission,
+)
 from backend.app.core.config import Settings, get_settings
 from backend.app.core.security import Permission
 from backend.app.database.session import get_db
@@ -190,7 +196,7 @@ def register_and_accept_invitation(
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> TokenPairResponse:
-    ip = request.client.host if request.client else None
+    ip = get_client_ip(request)
     return OrganizationService(db, settings).register_and_accept_invitation(payload, ip_address=ip)
 
 

@@ -148,6 +148,8 @@ class RefreshToken(Base):
 
     user: Mapped[User] = relationship(back_populates="refresh_tokens")
 
+    __table_args__ = (Index("ix_refresh_tokens_expires", "expires_at"),)
+
 
 class Candidate(Base, TimestampMixin):
     __tablename__ = "candidates"
@@ -347,6 +349,7 @@ class MatchingRequest(Base, TimestampMixin):
     )
 
     __table_args__ = (
+        Index("ix_matching_requests_status_updated", "status", "updated_at"),
         CheckConstraint(
             "status IN ('pending', 'running', 'completed', 'failed')",
             name="match_req_valid_status",
@@ -385,6 +388,7 @@ class MatchingResult(Base):
     matching_request: Mapped[MatchingRequest] = relationship(back_populates="results")
 
     __table_args__ = (
+        Index("ix_matching_results_org_created", "organization_id", "created_at"),
         UniqueConstraint(
             "matching_request_id",
             "candidate_id",
@@ -529,6 +533,8 @@ class InferenceLog(Base):
         DateTime(timezone=True), default=utcnow, nullable=False, index=True
     )
 
+    __table_args__ = (Index("ix_inference_logs_org_created", "organization_id", "created_at"),)
+
 
 class AuditEvent(Base):
     __tablename__ = "audit_events"
@@ -546,6 +552,8 @@ class AuditEvent(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=False, index=True
     )
+
+    __table_args__ = (Index("ix_audit_events_org_created", "organization_id", "created_at"),)
 
 
 class IdempotencyKey(Base):
@@ -568,6 +576,7 @@ class IdempotencyKey(Base):
     )
 
     __table_args__ = (
+        Index("ix_idempotency_keys_created", "created_at"),
         UniqueConstraint("organization_id", "key", "endpoint", name="uq_idempotency_org_key_ep"),
         CheckConstraint(
             "status IN ('processing', 'completed', 'failed')",

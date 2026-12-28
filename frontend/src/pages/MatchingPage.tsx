@@ -2,23 +2,19 @@ import React, { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { GitCompare } from 'lucide-react';
 import { apiRequest } from '../api/client';
-import type { Candidate, Job, MatchResult, Paginated } from '../types/api';
-import { EmptyState, ErrorAlert, LoadingSkeleton } from '../components/StateViews';
+import type { MatchResult, Paginated } from '../types/api';
+import { CandidatePicker, JobPicker } from '../components/EntityPicker';
+import { EmptyState, ErrorAlert, LoadingSkeleton, Notice, PageHeader } from '../components/StateViews';
+import { useAuth } from '../context/AuthContext';
+import { useI18n } from '../i18n/I18nContext';
 
 export const MatchingPage: React.FC = () => {
   const qc = useQueryClient();
+  const { t, number, percent, date, errorText } = useI18n();
+  const { hasPermission } = useAuth();
   const [candidateId, setCandidateId] = useState('');
   const [jobId, setJobId] = useState('');
-  const [latestResult, setLatestResult] = useState<MatchResult | null>(null);
 
-  const candsQ = useQuery({
-    queryKey: ['candidates-select'],
-    queryFn: () => apiRequest<Paginated<Candidate>>('/candidates?limit=100'),
-  });
-  const jobsQ = useQuery({
-    queryKey: ['jobs-select'],
-    queryFn: () => apiRequest<Paginated<Job>>('/jobs?limit=100'),
-  });
   const historyQ = useQuery({
     queryKey: ['matching-history'],
     queryFn: () => apiRequest<Paginated<MatchResult>>('/matching?limit=25'),
@@ -30,114 +26,123 @@ export const MatchingPage: React.FC = () => {
         method: 'POST',
         body: JSON.stringify({ candidate_id: candidateId, job_id: jobId }),
       }),
-    onSuccess: (res) => {
-      setLatestResult(res);
+    onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['matching-history'] });
       void qc.invalidateQueries({ queryKey: ['overview'] });
     },
   });
+  const latest = scoreMutation.data;
+  // A result must never be read as belonging to a newly selected pair
+  const select = (set: (id: string) => void) => (id: string) => {
+    set(id);
+    scoreMutation.reset();
+  };
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold">Semantic Matching (Model A)</h1>
-        <p className="text-sm text-slate-500">
-          Dual-Encoder PyTorch Transformer computing L2-normalized cosine similarity + Platt-calibrated confidence.
-        </p>
-      </div>
+      <PageHeader title={t('matching.title')} subtitle={t('matching.subtitle')} />
+      <Notice>{t('disclosure.decisionSupport')}</Notice>
 
-      <div className="card grid gap-4 md:grid-cols-3">
-        <select className="input-field" value={candidateId} onChange={(e) => setCandidateId(e.target.value)}>
-          <option value="">Select Candidate...</option>
-          {candsQ.data?.items.map((c) => (
-            <option key={c.id} value={c.id}>
-              {c.full_name} ({c.current_role || 'Candidate'})
-            </option>
-          ))}
-        </select>
-        <select className="input-field" value={jobId} onChange={(e) => setJobId(e.target.value)}>
-          <option value="">Select Job...</option>
-          {jobsQ.data?.items.map((j) => (
-            <option key={j.id} value={j.id}>
-              {j.title}
-            </option>
-          ))}
-        </select>
-        <button
-          className="btn-primary"
-          disabled={!candidateId || !jobId || scoreMutation.isPending}
-          onClick={() => scoreMutation.mutate()}
-        >
-          <GitCompare className="h-4 w-4" />
-          {scoreMutation.isPending ? 'Scoring...' : 'Score Candidate-Job Match'}
-        </button>
-      </div>
-
-      {scoreMutation.error && <ErrorAlert message={(scoreMutation.error as Error).message} />}
-
-      {latestResult && (
-        <div className="card space-y-4 border-brand-500/40">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <h2 className="text-lg font-semibold">Latest Match Explanation</h2>
-            <span className="badge bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200">
-              Model {latestResult.model_version} · {latestResult.latency_ms.toFixed(1)} ms
-            </span>
+      {hasPermission('matching:run') && (
+        <div className="card space-y-4">
+          <div className="grid gap-4 md:grid-cols-2">
+            <CandidatePicker value={candidateId} onChange={select(setCandidateId)} />
+            <JobPicker value={jobId} onChange={select(setJobId)} />
           </div>
-          <div className="grid gap-4 sm:grid-cols-2">
-            <div className="rounded-lg bg-brand-50 p-4 dark:bg-brand-600/10">
-              <p className="text-xs font-medium uppercase text-brand-700 dark:text-brand-200">
-                Calibrated Confidence (Platt Validation Target)
-              </p>
-              <p className="mt-1 text-3xl font-bold text-brand-700 dark:text-brand-200">
-                {(latestResult.calibrated_confidence * 100).toFixed(1)}%
-              </p>
-            </div>
-            <div className="rounded-lg bg-slate-100 p-4 dark:bg-slate-800">
-              <p className="text-xs font-medium uppercase text-slate-500">
-                Raw Cosine Similarity (Unscaled Geometry)
-              </p>
-              <p className="mt-1 text-3xl font-bold">{latestResult.similarity_score.toFixed(4)}</p>
-            </div>
-          </div>
-          <p className="text-sm text-slate-700 dark:text-slate-300">{latestResult.explanation.summary}</p>
-          <p className="text-xs text-slate-500">{latestResult.explanation.score_disclosure}</p>
+          <button
+            type="button"
+            className="btn-primary"
+            disabled={!candidateId || !jobId || scoreMutation.isPending}
+            onClick={() => scoreMutation.mutate()}
+          >
+            <GitCompare aria-hidden className="h-4 w-4" />
+            {t(scoreMutation.isPending ? 'matching.running' : 'matching.run')}
+          </button>
         </div>
       )}
 
-      <div className="card">
-        <h2 className="mb-4 text-base font-semibold">Matching History</h2>
+      {scoreMutation.error && <ErrorAlert message={errorText(scoreMutation.error)} />}
+
+      <div aria-live="polite">
+        {latest && (
+          <div className="card space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h2 className="text-lg font-semibold">{t('matching.latest')}</h2>
+              <span className="badge bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200">
+                {t('common.model')} {latest.model_version} · {t('common.ms', { count: number(latest.latency_ms, 1) })}
+              </span>
+            </div>
+            <dl className="grid gap-4 sm:grid-cols-2">
+              <div className="rounded-lg bg-brand-50 p-4 text-brand-700 dark:bg-brand-600/10 dark:text-brand-200">
+                <dt className="text-xs font-medium">{t('matching.confidence')}</dt>
+                <dd className="mt-1 text-3xl font-bold">{percent(latest.calibrated_confidence)}</dd>
+              </div>
+              <div className="rounded-lg bg-slate-100 p-4 dark:bg-slate-800">
+                <dt className="text-muted text-xs font-medium">{t('matching.similarity')}</dt>
+                <dd className="mt-1 text-3xl font-bold">{number(latest.similarity_score, 4)}</dd>
+              </div>
+            </dl>
+            <p dir="auto" className="text-sm text-slate-700 dark:text-slate-300">
+              {latest.explanation.summary}
+            </p>
+            <p dir="auto" className="text-muted text-xs">
+              {latest.explanation.score_disclosure}
+            </p>
+          </div>
+        )}
+      </div>
+
+      <section className="space-y-4">
+        <h2 className="text-base font-semibold">{t('matching.history')}</h2>
         {historyQ.isLoading && <LoadingSkeleton rows={4} />}
-        {historyQ.error && <ErrorAlert message={(historyQ.error as Error).message} />}
+        {historyQ.error && (
+          <ErrorAlert message={errorText(historyQ.error)} onRetry={() => void historyQ.refetch()} />
+        )}
         {historyQ.data && historyQ.data.items.length === 0 && (
-          <EmptyState title="No match records yet" description="Score a candidate-job pair above." />
+          <EmptyState title={t('matching.emptyTitle')} description={t('matching.emptyBody')} />
         )}
         {historyQ.data && historyQ.data.items.length > 0 && (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-sm">
-              <thead className="border-b border-slate-200 text-xs uppercase text-slate-500 dark:border-slate-800">
+          <div className="card overflow-x-auto">
+            <table className="w-full text-sm">
+              <caption className="sr-only">{t('matching.history')}</caption>
+              <thead className="text-muted border-b border-slate-200 text-xs dark:border-slate-800">
                 <tr>
-                  <th className="py-2 pr-4">Model</th>
-                  <th className="py-2 pr-4">Calibrated Confidence</th>
-                  <th className="py-2 pr-4">Raw Cosine</th>
-                  <th className="py-2 pr-4">Summary</th>
-                  <th className="py-2">Latency</th>
+                  {(
+                    [
+                      'matching.date',
+                      'common.model',
+                      'matching.confidence',
+                      'matching.similarity',
+                      'matching.summary',
+                      'matching.latency',
+                    ] as const
+                  ).map((key) => (
+                    <th key={key} scope="col" className="py-2 pe-4 text-start">
+                      {t(key)}
+                    </th>
+                  ))}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
                 {historyQ.data.items.map((m) => (
                   <tr key={m.id}>
-                    <td className="py-2.5 pr-4 font-mono text-xs">{m.model_version}</td>
-                    <td className="py-2.5 pr-4 font-semibold">{(m.calibrated_confidence * 100).toFixed(1)}%</td>
-                    <td className="py-2.5 pr-4 font-mono text-xs">{m.similarity_score.toFixed(4)}</td>
-                    <td className="py-2.5 pr-4 text-xs text-slate-600 dark:text-slate-300">{m.explanation.summary}</td>
-                    <td className="py-2.5 text-xs text-slate-500">{m.latency_ms.toFixed(1)} ms</td>
+                    <td className="whitespace-nowrap py-2.5 pe-4 text-xs">{date(m.created_at)}</td>
+                    <td className="py-2.5 pe-4 font-mono text-xs">{m.model_version}</td>
+                    <td className="py-2.5 pe-4 font-semibold">{percent(m.calibrated_confidence)}</td>
+                    <td className="py-2.5 pe-4 font-mono text-xs">{number(m.similarity_score, 4)}</td>
+                    <td dir="auto" className="py-2.5 pe-4 text-xs text-slate-600 dark:text-slate-300">
+                      {m.explanation.summary}
+                    </td>
+                    <td className="text-muted whitespace-nowrap py-2.5 text-xs">
+                      {t('common.ms', { count: number(m.latency_ms, 1) })}
+                    </td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
         )}
-      </div>
+      </section>
     </div>
   );
 };

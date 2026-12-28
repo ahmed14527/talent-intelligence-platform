@@ -1,160 +1,237 @@
 import React, { useState } from 'react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
-import { Plus, Search } from 'lucide-react';
+import { Plus } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import type { Job, Paginated } from '../types/api';
-import { EmptyState, ErrorAlert, LoadingSkeleton } from '../components/StateViews';
+import { Field } from '../components/Field';
+import { Modal } from '../components/Modal';
+import { Pagination } from '../components/Pagination';
+import { EmptyState, ErrorAlert, LoadingSkeleton, PageHeader, SuccessMessage } from '../components/StateViews';
+import { useAuth } from '../context/AuthContext';
+import { useDebouncedValue } from '../hooks/useDebouncedValue';
+import { useI18n } from '../i18n/I18nContext';
+import { splitList } from '../lib/splitList';
 
-export const JobsPage: React.FC = () => {
+const PAGE_SIZE = 15;
+const STATUSES = ['open', 'draft', 'paused', 'closed'] as const;
+
+const STATUS_STYLE: Record<string, string> = {
+  open: 'bg-emerald-100 text-emerald-900 dark:bg-emerald-900/50 dark:text-emerald-200',
+  paused: 'bg-amber-100 text-amber-900 dark:bg-amber-900/50 dark:text-amber-200',
+};
+
+const NewJobModal: React.FC<{ onClose: () => void; onCreated: () => void }> = ({ onClose, onCreated }) => {
+  const { t, errorText } = useI18n();
   const qc = useQueryClient();
-  const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState('');
-  const [offset, setOffset] = useState(0);
-  const [showModal, setShowModal] = useState(false);
-
-  const [title, setTitle] = useState('');
-  const [department, setDepartment] = useState('AI Engineering');
-  const [minYears, setMinYears] = useState('4');
-  const [reqSkills, setReqSkills] = useState('Python, PyTorch, Docker, FastAPI');
-  const [prefSkills, setPrefSkills] = useState('Kubernetes, MLflow');
-  const [description, setDescription] = useState('');
-
-  const { data, isLoading, error, refetch } = useQuery({
-    queryKey: ['jobs', search, statusFilter, offset],
-    queryFn: () => {
-      const params = new URLSearchParams({ limit: '15', offset: String(offset) });
-      if (search.trim()) params.set('search', search.trim());
-      if (statusFilter) params.set('status', statusFilter);
-      return apiRequest<Paginated<Job>>(`/jobs?${params.toString()}`);
-    },
-  });
+  const [form, setForm] = useState({ title: '', department: '', years: '', required: '', preferred: '', description: '' });
+  const set = (key: keyof typeof form) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) =>
+    setForm((prev) => ({ ...prev, [key]: e.target.value }));
 
   const createMutation = useMutation({
     mutationFn: () =>
       apiRequest<Job>('/jobs', {
         method: 'POST',
         body: JSON.stringify({
-          title,
-          department,
-          min_experience_years: Number(minYears) || 0,
-          description,
+          title: form.title.trim(),
+          department: form.department.trim() || null,
+          min_experience_years: Number(form.years) || 0,
+          description: form.description,
           requirements: [
-            ...reqSkills
-              .split(/[,;\n•]+/)
-              .map((s) => s.trim())
-              .filter(Boolean)
-              .map((raw_skill) => ({ raw_skill, requirement_type: 'required', weight: 1.5 })),
-            ...prefSkills
-              .split(/[,;\n•]+/)
-              .map((s) => s.trim())
-              .filter(Boolean)
-              .map((raw_skill) => ({ raw_skill, requirement_type: 'preferred', weight: 0.8 })),
+            ...splitList(form.required).map((raw_skill) => ({ raw_skill, requirement_type: 'required', weight: 1.5 })),
+            ...splitList(form.preferred).map((raw_skill) => ({ raw_skill, requirement_type: 'preferred', weight: 0.8 })),
           ],
         }),
       }),
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ['jobs'] });
-      void qc.invalidateQueries({ queryKey: ['overview'] });
-      setShowModal(false);
-      setTitle('');
-      setDescription('');
+      for (const key of ['jobs', 'overview', 'picker']) void qc.invalidateQueries({ queryKey: [key] });
+      onCreated();
     },
   });
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold">Jobs</h1>
-          <p className="text-sm text-slate-500">Define job requirements with required vs. preferred taxonomy skills.</p>
+    <Modal title={t('jobs.newTitle')} onClose={onClose}>
+      <form
+        className="space-y-4"
+        onSubmit={(e) => {
+          e.preventDefault();
+          createMutation.mutate();
+        }}
+      >
+        {createMutation.error && <ErrorAlert message={errorText(createMutation.error)} />}
+        <Field label={t('jobs.titleField')} required>
+          {(f) => <input {...f} className="input-field" minLength={2} maxLength={200} value={form.title} onChange={set('title')} />}
+        </Field>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Field label={t('jobs.department')}>
+            {(f) => <input {...f} className="input-field" maxLength={120} value={form.department} onChange={set('department')} />}
+          </Field>
+          <Field label={t('jobs.minExperience')}>
+            {(f) => <input {...f} type="number" min={0} max={40} step="0.5" className="input-field" value={form.years} onChange={set('years')} />}
+          </Field>
         </div>
-        <button className="btn-primary" onClick={() => setShowModal(true)}>
-          <Plus className="h-4 w-4" /> Create Job
-        </button>
-      </div>
+        <Field label={t('jobs.requiredInput')}>
+          {(f) => <input {...f} className="input-field" value={form.required} onChange={set('required')} />}
+        </Field>
+        <Field label={t('jobs.preferredInput')}>
+          {(f) => <input {...f} className="input-field" value={form.preferred} onChange={set('preferred')} />}
+        </Field>
+        <Field label={t('jobs.description')}>
+          {(f) => <textarea {...f} rows={3} maxLength={8000} className="input-field" value={form.description} onChange={set('description')} />}
+        </Field>
+        <div className="flex justify-end gap-2">
+          <button type="button" className="btn-secondary" onClick={onClose}>
+            {t('common.cancel')}
+          </button>
+          <button type="submit" className="btn-primary" disabled={createMutation.isPending}>
+            {t(createMutation.isPending ? 'common.saving' : 'jobs.create')}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+};
+
+export const JobsPage: React.FC = () => {
+  const { t, number, errorText } = useI18n();
+  const { hasPermission } = useAuth();
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState('');
+  const [offset, setOffset] = useState(0);
+  const [showModal, setShowModal] = useState(false);
+  const [created, setCreated] = useState(false);
+  const term = useDebouncedValue(search.trim());
+
+  const { data, isLoading, error, refetch } = useQuery({
+    queryKey: ['jobs', term, statusFilter, offset],
+    queryFn: () => {
+      const params = new URLSearchParams({ limit: String(PAGE_SIZE), offset: String(offset) });
+      if (term) params.set('search', term);
+      if (statusFilter) params.set('status', statusFilter);
+      return apiRequest<Paginated<Job>>(`/jobs?${params.toString()}`);
+    },
+    placeholderData: keepPreviousData,
+  });
+
+  const statusLabel = (status: string) =>
+    (STATUSES as readonly string[]).includes(status) ? t(`jobs.status.${status as (typeof STATUSES)[number]}`) : status;
+
+  return (
+    <div className="space-y-6">
+      <PageHeader
+        title={t('nav.jobs')}
+        subtitle={t('jobs.subtitle')}
+        action={
+          hasPermission('jobs:write') && (
+            <button
+              type="button"
+              className="btn-primary"
+              onClick={() => {
+                setCreated(false);
+                setShowModal(true);
+              }}
+            >
+              <Plus aria-hidden className="h-4 w-4" /> {t('jobs.create')}
+            </button>
+          )
+        }
+      />
+
+      <SuccessMessage>{created && t('jobs.created')}</SuccessMessage>
 
       <div className="flex flex-wrap gap-3">
-        <div className="relative max-w-md flex-1">
-          <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
-          <input
-            className="input-field pl-9"
-            placeholder="Search job title or department..."
-            value={search}
-            onChange={(e) => {
-              setSearch(e.target.value);
-              setOffset(0);
-            }}
-          />
-        </div>
-        <select className="input-field w-40" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
-          <option value="">All statuses</option>
-          <option value="open">Open</option>
-          <option value="draft">Draft</option>
-          <option value="paused">Paused</option>
-          <option value="closed">Closed</option>
-        </select>
+        <Field label={t('jobs.search')} className="max-w-md flex-1">
+          {(f) => (
+            <input
+              {...f}
+              type="search"
+              className="input-field"
+              value={search}
+              onChange={(e) => {
+                setSearch(e.target.value);
+                setOffset(0);
+              }}
+            />
+          )}
+        </Field>
+        <Field label={t('jobs.statusFilter')} className="w-40">
+          {(f) => (
+            <select
+              {...f}
+              className="input-field"
+              value={statusFilter}
+              onChange={(e) => {
+                setStatusFilter(e.target.value);
+                setOffset(0);
+              }}
+            >
+              <option value="">{t('jobs.allStatuses')}</option>
+              {STATUSES.map((status) => (
+                <option key={status} value={status}>
+                  {statusLabel(status)}
+                </option>
+              ))}
+            </select>
+          )}
+        </Field>
       </div>
 
       {isLoading && <LoadingSkeleton rows={5} />}
-      {error && <ErrorAlert message={(error as Error).message} onRetry={() => void refetch()} />}
+      {error && <ErrorAlert message={errorText(error)} onRetry={() => void refetch()} />}
       {data && data.items.length === 0 && (
-        <EmptyState title="No jobs yet" description="Create a job posting to score and rank candidates." />
+        <EmptyState title={t('jobs.emptyTitle')} description={t('jobs.emptyBody')} />
       )}
 
       {data && data.items.length > 0 && (
-        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-          {data.items.map((job) => (
-            <Link key={job.id} to={`/jobs/${job.id}`} className="card block transition hover:border-brand-500">
-              <div className="flex items-start justify-between gap-2">
-                <h2 className="font-semibold">{job.title}</h2>
-                <span className="badge bg-emerald-100 text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-200">
-                  {job.status}
-                </span>
-              </div>
-              <p className="mt-1 text-xs text-slate-500">
-                {job.department || 'General'} · Min {job.min_experience_years} yrs · {job.seniority_level}
-              </p>
-              <div className="mt-3 flex flex-wrap gap-1.5">
-                {job.requirements.slice(0, 6).map((r) => (
-                  <span
-                    key={r.id}
-                    className={`badge ${
-                      r.requirement_type === 'required'
-                        ? 'bg-brand-50 text-brand-700 dark:bg-brand-600/20 dark:text-brand-200'
-                        : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
-                    }`}
-                  >
-                    {r.normalized_skill}
-                  </span>
-                ))}
-              </div>
-            </Link>
-          ))}
-        </div>
+        <>
+          <ul className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+            {data.items.map((job) => (
+              <li key={job.id}>
+                <Link to={`/jobs/${job.id}`} className="card block h-full transition hover:border-brand-500">
+                  <div className="flex items-start justify-between gap-2">
+                    <h2 className="font-semibold">
+                      <bdi>{job.title}</bdi>
+                    </h2>
+                    <span
+                      className={`badge ${STATUS_STYLE[job.status] ?? 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200'}`}
+                    >
+                      {statusLabel(job.status)}
+                    </span>
+                  </div>
+                  <p className="text-muted mt-1 text-xs">
+                    <bdi>{job.department || t('jobs.general')}</bdi> ·{' '}
+                    {t('jobs.minYears', { count: number(job.min_experience_years) })} · {job.seniority_level}
+                  </p>
+                  <div className="mt-3 flex flex-wrap gap-1.5">
+                    {job.requirements.slice(0, 6).map((r) => (
+                      <span
+                        key={r.id}
+                        className={`badge ${
+                          r.requirement_type === 'required'
+                            ? 'bg-brand-50 text-brand-700 dark:bg-brand-600/20 dark:text-brand-200'
+                            : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                        }`}
+                      >
+                        {r.normalized_skill}
+                      </span>
+                    ))}
+                  </div>
+                </Link>
+              </li>
+            ))}
+          </ul>
+          <Pagination total={data.total} offset={offset} pageSize={PAGE_SIZE} onChange={setOffset} />
+        </>
       )}
 
       {showModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-          <div className="card w-full max-w-lg space-y-4">
-            <h2 className="text-lg font-bold">New Job Description</h2>
-            {createMutation.error && <ErrorAlert message={(createMutation.error as Error).message} />}
-            <input className="input-field" placeholder="Job title *" value={title} onChange={(e) => setTitle(e.target.value)} />
-            <div className="grid gap-3 sm:grid-cols-2">
-              <input className="input-field" placeholder="Department" value={department} onChange={(e) => setDepartment(e.target.value)} />
-              <input className="input-field" type="number" step="0.5" placeholder="Min experience years" value={minYears} onChange={(e) => setMinYears(e.target.value)} />
-            </div>
-            <input className="input-field" placeholder="Required skills (comma-separated)" value={reqSkills} onChange={(e) => setReqSkills(e.target.value)} />
-            <input className="input-field" placeholder="Preferred skills (comma-separated)" value={prefSkills} onChange={(e) => setPrefSkills(e.target.value)} />
-            <textarea className="input-field" rows={3} placeholder="Description" value={description} onChange={(e) => setDescription(e.target.value)} />
-            <div className="flex justify-end gap-2">
-              <button className="btn-secondary" onClick={() => setShowModal(false)}>Cancel</button>
-              <button className="btn-primary" disabled={!title.trim() || createMutation.isPending} onClick={() => createMutation.mutate()}>
-                Create Job
-              </button>
-            </div>
-          </div>
-        </div>
+        <NewJobModal
+          onClose={() => setShowModal(false)}
+          onCreated={() => {
+            setShowModal(false);
+            setCreated(true);
+          }}
+        />
       )}
     </div>
   );

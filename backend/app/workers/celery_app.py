@@ -12,7 +12,7 @@ celery_app = Celery(
     "talent_intelligence_workers",
     broker=settings.celery_broker_url,
     backend=settings.celery_result_backend,
-    include=["backend.app.workers.tasks"],
+    include=["backend.app.workers.tasks", "backend.app.workers.maintenance"],
 )
 
 _connect_timeout = float(settings.celery_broker_connect_timeout_seconds)
@@ -28,6 +28,9 @@ celery_app.conf.update(
     task_acks_late=True,
     task_reject_on_worker_lost=True,
     worker_prefetch_multiplier=1,
+    # Recycle children periodically to bound memory growth of long-lived ML workers
+    worker_max_tasks_per_child=500,
+    result_expires=86400,
     task_time_limit=settings.celery_task_time_limit_seconds,
     task_soft_time_limit=settings.celery_task_soft_time_limit_seconds,
     task_always_eager=settings.celery_task_always_eager,
@@ -54,3 +57,17 @@ celery_app.conf.update(
         "retry_on_timeout": False,
     },
 )
+
+
+def _every(task: str, seconds: int) -> dict[str, object]:
+    # Expiring unconsumed runs keeps a stopped worker from building up a maintenance backlog
+    return {"task": task, "schedule": float(seconds), "options": {"expires": seconds}}
+
+
+celery_app.conf.beat_schedule = {
+    "worker-heartbeat": _every("tip.maintenance.heartbeat", 30),
+    "fail-stale-matching-requests": _every("tip.maintenance.fail_stale_matching_requests", 300),
+    "purge-expired-records": _every("tip.maintenance.purge_expired_records", 3600),
+    "purge-orphaned-uploads": _every("tip.maintenance.purge_orphaned_uploads", 3600),
+    "compute-matching-drift": _every("tip.maintenance.compute_matching_drift", 900),
+}

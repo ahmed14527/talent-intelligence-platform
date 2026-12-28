@@ -5,6 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 from kombu.exceptions import OperationalError as KombuOperationalError
@@ -16,6 +19,7 @@ from sqlalchemy.orm import Session
 
 from backend.app.core.config import Settings
 from backend.app.core.exceptions import ConflictError, NotFoundError, ServiceUnavailableError, ValidationAppError
+from backend.app.core.logging import get_logger
 from backend.app.core.telemetry import (
     ML_INFERENCE_BATCH_SIZE,
     ML_INFERENCE_LATENCY_SECONDS,
@@ -34,20 +38,24 @@ from backend.app.models import (
 )
 from backend.app.repositories.talent import CandidateRepository, JobRepository, MatchingRepository
 from ml.datasets.taxonomy import get_taxonomy
+from ml.features.education import DEFAULT_DEGREE, highest_degree, normalize_degree
 from ml.inference.engine import CandidatePayload, InferenceEngine, JobPayload
+from ml.inference.errors import ModelVersionNotFoundError
 from ml.preprocessing.skill_extractor import (
     extract_candidate_skills_from_sections,
     normalize_skill_list,
     parse_job_description,
 )
 
+logger = get_logger(__name__)
+
 
 def orm_candidate_to_payload(cand: Candidate) -> CandidatePayload:
-    edu_level = "bachelors"
+    edu_level = DEFAULT_DEGREE
     if cand.education:
-        edu_level = cand.education[0].degree.lower()
+        edu_level = highest_degree(edu.degree for edu in cand.education)
     elif isinstance(cand.parsed_metadata_json, dict) and cand.parsed_metadata_json.get("detected_education"):
-        edu_level = str(cand.parsed_metadata_json["detected_education"]).lower()
+        edu_level = normalize_degree(str(cand.parsed_metadata_json["detected_education"]))
 
     taxonomy = get_taxonomy()
     extracted = extract_candidate_skills_from_sections(
@@ -91,10 +99,27 @@ def orm_job_to_payload(job: Job) -> JobPayload:
         required_skills=req,
         preferred_skills=pref,
         min_experience_years=float(job.min_experience_years),
-        education_requirement=job.education_requirement or "bachelors",
+        education_requirement=normalize_degree(job.education_requirement),
         description=job.description or "",
         responsibilities=job.responsibilities or "",
     )
+
+
+@contextmanager
+def _inference_errors(model_name: str) -> Iterator[None]:
+    """Translate inference failures into client-safe API errors, keeping detail in the logs."""
+    try:
+        yield
+    except ModelVersionNotFoundError as exc:
+        raise NotFoundError("The requested model version is not registered.") from exc
+    except (TimeoutError, RuntimeError, ValueError) as exc:
+        ML_INFERENCE_REQUESTS_TOTAL.labels(
+            model_name=model_name, model_version="unknown", status="error"
+        ).inc()
+        logger.exception("Inference call failed", extra={"extra_data": {"model_name": model_name}})
+        if isinstance(exc, TimeoutError):
+            raise ServiceUnavailableError("Model inference timed out. Please retry.") from exc
+        raise ServiceUnavailableError("Model inference is temporarily unavailable.") from exc
 
 
 class IntelligenceService:
@@ -156,17 +181,27 @@ class IntelligenceService:
                 raise ConflictError("Idempotency-Key reused with a different request payload.") from None
             if existing.status == "completed":
                 return None, existing.response_body_json
-            if existing.status == "failed":
-                # Atomically reclaim a failed attempt for clean retry
+            started = existing.created_at
+            if started.tzinfo is None:
+                started = started.replace(tzinfo=UTC)
+            now = datetime.now(UTC)
+            # A process killed mid-request leaves "processing" behind forever. The lease is far
+            # longer than any bounded request, so an expired one has no live owner.
+            lease = timedelta(seconds=self.settings.idempotency_stale_processing_seconds)
+            abandoned = existing.status == "processing" and now - started > lease
+            if existing.status == "failed" or abandoned:
+                # Conditional on the observed state so only one retry wins the reservation
                 reclaimed = cast(
                     CursorResult[Any],
                     self.db.execute(
                         update(IdempotencyKey)
                         .where(
                             IdempotencyKey.id == existing.id,
-                            IdempotencyKey.status == "failed",
+                            IdempotencyKey.status == existing.status,
+                            IdempotencyKey.created_at == existing.created_at,
                         )
-                        .values(status="processing", response_status=0)
+                        .values(status="processing", response_status=0, created_at=now)
+                        .execution_options(synchronize_session=False)
                     ),
                 )
                 self.db.commit()
@@ -182,84 +217,36 @@ class IntelligenceService:
         status_code: int,
         response_body: dict[str, Any],
     ) -> None:
-        if reservation_id is None:
-            return
-        self.db.execute(
-            update(IdempotencyKey)
-            .where(IdempotencyKey.id == reservation_id)
-            .values(
-                status="completed",
-                response_status=status_code,
-                response_body_json=response_body,
+        """Record the response and commit it together with the caller's pending writes.
+
+        Callers run the operation with `commit=False`, so results and the completed key become
+        durable atomically: a crash can no longer persist results that a retry then duplicates.
+        """
+        if reservation_id is not None:
+            self.db.execute(
+                update(IdempotencyKey)
+                .where(IdempotencyKey.id == reservation_id)
+                .values(
+                    status="completed",
+                    response_status=status_code,
+                    response_body_json=response_body,
+                )
             )
-        )
         self.db.commit()
 
-    def fail_idempotency(self, reservation_id: uuid.UUID | None) -> None:
-        if reservation_id is None:
-            return
-        self.db.rollback()
-        self.db.execute(
-            update(IdempotencyKey)
-            .where(
-                IdempotencyKey.id == reservation_id,
-                IdempotencyKey.status == "processing",
-            )
-            .values(status="failed", response_status=500)
-        )
-        self.db.commit()
-
-    def check_idempotency(
-        self,
-        organization_id: uuid.UUID,
-        key: str | None,
-        endpoint: str,
-        payload_dict: dict[str, Any],
-    ) -> tuple[str | None, dict[str, Any] | None]:
-        """Backward-compatible helper delegating to DB lookup."""
-        if not key:
-            return None, None
-        req_hash = hashlib.sha256(
-            json.dumps(payload_dict, sort_keys=True, default=str).encode("utf-8")
-        ).hexdigest()
-        existing = self.db.scalar(
-            select(IdempotencyKey).where(
-                IdempotencyKey.organization_id == organization_id,
-                IdempotencyKey.key == key,
-                IdempotencyKey.endpoint == endpoint,
-            )
-        )
-        if existing is not None:
-            if existing.request_hash != req_hash:
-                raise ConflictError("Idempotency-Key reused with a different request payload.")
-            if existing.status == "completed":
-                return req_hash, existing.response_body_json
-            if existing.status == "processing":
-                raise ConflictError("A request with this Idempotency-Key is already in progress.")
-        return req_hash, None
-
-    def store_idempotency(
-        self,
-        organization_id: uuid.UUID,
-        key: str | None,
-        endpoint: str,
-        request_hash: str | None,
-        status_code: int,
-        response_body: dict[str, Any],
+    def fail_idempotency(
+        self, reservation_id: uuid.UUID | None, *, include_completed: bool = False
     ) -> None:
-        if not key or not request_hash:
+        self.db.rollback()
+        if reservation_id is None:
             return
-        self.db.add(
-            IdempotencyKey(
-                organization_id=organization_id,
-                key=key,
-                endpoint=endpoint,
-                request_hash=request_hash,
-                status="completed",
-                response_status=status_code,
-                response_body_json=response_body,
-            )
+        states = ("processing", "completed") if include_completed else ("processing",)
+        self.db.execute(
+            update(IdempotencyKey)
+            .where(IdempotencyKey.id == reservation_id, IdempotencyKey.status.in_(states))
+            .values(status="failed", response_status=500, response_body_json={})
         )
+        self.db.commit()
 
     def _log_inference(
         self,
@@ -313,6 +300,7 @@ class IntelligenceService:
         candidate_id: uuid.UUID,
         job_id: uuid.UUID,
         model_version: str | None = None,
+        commit: bool = True,
     ) -> MatchingResult:
         cand = self.cand_repo.get_by_id(organization_id, candidate_id)
         if cand is None:
@@ -321,16 +309,12 @@ class IntelligenceService:
         if job is None:
             raise NotFoundError("Job not found.")
 
-        try:
+        with _inference_errors("matching"):
             out = self.engine.score_match(
                 orm_candidate_to_payload(cand),
                 orm_job_to_payload(job),
                 model_version=model_version,
             )
-        except TimeoutError as exc:
-            raise ServiceUnavailableError(str(exc)) from exc
-        except RuntimeError as exc:
-            raise ServiceUnavailableError(str(exc)) from exc
 
         req_row = MatchingRequest(
             organization_id=organization_id,
@@ -367,9 +351,14 @@ class IntelligenceService:
             device=str(self.engine.device),
             scores=[out["calibrated_confidence"]],
         )
-        self.db.commit()
-        self.db.refresh(res_row)
+        self._flush_or_commit(commit)
         return res_row
+
+    def _flush_or_commit(self, commit: bool) -> None:
+        if commit:
+            self.db.commit()
+        else:
+            self.db.flush()
 
     def batch_match(
         self,
@@ -380,7 +369,15 @@ class IntelligenceService:
         candidate_ids: list[uuid.UUID],
         model_version: str | None = None,
         async_execution: bool = False,
+        commit: bool = True,
+        reservation_id: uuid.UUID | None = None,
+        serialize: Callable[[MatchingRequest], dict[str, Any]] | None = None,
     ) -> MatchingRequest:
+        """Match a batch synchronously, or enqueue it.
+
+        For async execution the request row and the idempotent response are committed *before*
+        the task is published, so a crash in between cannot enqueue the same batch twice.
+        """
         if len(candidate_ids) > self.settings.max_batch_match_items:
             raise ValidationAppError(
                 f"Batch size exceeds maximum limit of {self.settings.max_batch_match_items}."
@@ -404,10 +401,14 @@ class IntelligenceService:
                 request_type="batch",
                 status="pending",
                 candidate_count=len(cands),
+                task_id=str(uuid.uuid4()),
             )
             self.db.add(req_row)
-            self.db.commit()
-            self.db.refresh(req_row)
+            self.db.flush()
+            if reservation_id is not None and serialize is not None:
+                self.complete_idempotency(reservation_id, 200, serialize(req_row))
+            else:
+                self.db.commit()
 
             # Bounded fail-fast broker publish (F-06): never hang indefinitely on Redis outage
             task_args = [
@@ -419,15 +420,18 @@ class IntelligenceService:
             ]
             try:
                 if celery_app.conf.task_always_eager:
-                    task = run_batch_matching_task.apply_async(args=task_args, retry=False)
+                    run_batch_matching_task.apply_async(
+                        args=task_args, task_id=req_row.task_id, retry=False
+                    )
                 else:
                     with celery_app.connection_for_write(
                         url=celery_app.conf.broker_url,
                         connect_timeout=float(self.settings.celery_broker_connect_timeout_seconds),
                     ) as conn:
                         conn.ensure_connection(max_retries=0)
-                        task = run_batch_matching_task.apply_async(
+                        run_batch_matching_task.apply_async(
                             args=task_args,
+                            task_id=req_row.task_id,
                             connection=conn,
                             retry=False,
                         )
@@ -435,24 +439,23 @@ class IntelligenceService:
                 req_row.status = "failed"
                 req_row.error_message = "Background task broker temporarily unavailable."
                 self.db.commit()
+                # Nothing was enqueued: let the same Idempotency-Key be retried
+                self.fail_idempotency(reservation_id, include_completed=True)
                 raise ServiceUnavailableError(
                     "Background task queue is temporarily unavailable. Please retry later."
                 ) from exc
 
-            req_row.task_id = task.id
-            self.db.commit()
+            self.db.expire_all()
             loaded = self.match_repo.get_request(organization_id, req_row.id)
             assert loaded is not None
             return loaded
 
-        try:
+        with _inference_errors("matching"):
             batch_out = self.engine.batch_match(
                 [orm_candidate_to_payload(c) for c in cands],
                 orm_job_to_payload(job),
                 model_version=model_version,
             )
-        except (TimeoutError, RuntimeError) as exc:
-            raise ServiceUnavailableError(str(exc)) from exc
 
         req_row = MatchingRequest(
             organization_id=organization_id,
@@ -493,7 +496,7 @@ class IntelligenceService:
             device=batch_out["device"],
             scores=scores,
         )
-        self.db.commit()
+        self._flush_or_commit(commit)
         loaded = self.match_repo.get_request(organization_id, req_row.id)
         assert loaded is not None
         return loaded
@@ -511,11 +514,17 @@ class IntelligenceService:
         job = self.job_repo.get_by_id(organization_id, job_id)
         if job is None:
             raise NotFoundError("Job not found.")
-        bounded_limit = max(1, min(limit, self.settings.max_ranking_candidates))
+        # `limit` bounds the *output*. It used to cut the candidate pool before scoring, so the
+        # best candidate could be dropped unseen merely for not being among the newest `limit`.
+        pool_cap = self.settings.max_ranking_candidates
+        bounded_limit = max(1, min(limit, pool_cap))
         if candidate_ids:
-            cands = self.cand_repo.get_many_by_ids(organization_id, candidate_ids, max_items=bounded_limit)
+            cands = self.cand_repo.get_many_by_ids(organization_id, candidate_ids, max_items=pool_cap)
+            eligible_total = len(set(candidate_ids))
         else:
-            cands, _ = self.cand_repo.list_paginated(organization_id, limit=bounded_limit, offset=0)
+            cands, eligible_total = self.cand_repo.list_paginated(
+                organization_id, limit=pool_cap, offset=0, exclude_anonymized=True
+            )
 
         if not cands:
             return {
@@ -525,23 +534,23 @@ class IntelligenceService:
                 "matching_model_version": matching_version or "none",
                 "ranking_mode": "listwise",
                 "latency_ms": 0.0,
+                "candidates_scored": 0,
+                "candidates_eligible": eligible_total,
                 "ranked_candidates": [],
             }
 
-        try:
+        with _inference_errors("ranking"):
             rank_out = self.engine.rank_candidates(
                 [orm_candidate_to_payload(c) for c in cands],
                 orm_job_to_payload(job),
                 matching_version=matching_version,
                 ranking_version=ranking_version,
             )
-        except (TimeoutError, RuntimeError) as exc:
-            raise ServiceUnavailableError(str(exc)) from exc
 
         cand_by_id = {str(c.id): c for c in cands}
         enriched: list[dict[str, Any]] = []
         scores: list[float] = []
-        for item in rank_out["ranked_candidates"]:
+        for item in rank_out["ranked_candidates"][:bounded_limit]:
             c_orm = cand_by_id[item["candidate_id"]]
             scores.append(item["calibrated_confidence"])
             self.db.add(
@@ -589,6 +598,8 @@ class IntelligenceService:
             "matching_model_version": rank_out["matching_model_version"],
             "ranking_mode": rank_out["ranking_mode"],
             "latency_ms": rank_out["latency_ms"],
+            "candidates_scored": len(cands),
+            "candidates_eligible": eligible_total,
             "ranked_candidates": enriched,
         }
 
@@ -607,14 +618,12 @@ class IntelligenceService:
         if job is None:
             raise NotFoundError("Job not found.")
 
-        try:
+        with _inference_errors("skill_gap"):
             out = self.engine.analyze_skill_gaps(
                 orm_candidate_to_payload(cand),
                 orm_job_to_payload(job),
                 model_version=model_version,
             )
-        except (TimeoutError, RuntimeError) as exc:
-            raise ServiceUnavailableError(str(exc)) from exc
 
         rec = Recommendation(
             organization_id=organization_id,
@@ -651,14 +660,12 @@ class IntelligenceService:
         if cand is None:
             raise NotFoundError("Candidate not found.")
 
-        try:
+        with _inference_errors("career_path"):
             out = self.engine.recommend_career_paths(
                 orm_candidate_to_payload(cand),
                 top_k=top_k,
                 model_version=model_version,
             )
-        except (TimeoutError, RuntimeError) as exc:
-            raise ServiceUnavailableError(str(exc)) from exc
 
         rec = Recommendation(
             organization_id=organization_id,

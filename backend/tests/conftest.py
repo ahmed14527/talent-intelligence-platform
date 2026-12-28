@@ -153,7 +153,8 @@ def register_tenant(
         },
     )
     assert resp.status_code == 201, resp.text
-    return resp.json()
+    body: dict = resp.json()
+    return body
 
 
 def auth_headers(token: str) -> dict[str, str]:

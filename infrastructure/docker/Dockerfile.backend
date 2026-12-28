@@ -7,19 +7,21 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /build
 
+ARG TORCH_VERSION=2.16.0
+
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential libpq-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # Include README.md required by pyproject.toml metadata during PEP 517 build
-COPY pyproject.toml README.md requirements-ml.txt ./
+COPY pyproject.toml README.md requirements-ml.txt constraints.txt ./
 COPY backend ./backend
 COPY ml ./ml
 COPY data/taxonomy ./data/taxonomy
 
 RUN python -m venv /opt/venv \
     && /opt/venv/bin/pip install --upgrade pip \
-    && /opt/venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu \
-    && /opt/venv/bin/pip install --no-build-isolation . || /opt/venv/bin/pip install .
+    && /opt/venv/bin/pip install "torch==${TORCH_VERSION}" --index-url https://download.pytorch.org/whl/cpu \
+    && /opt/venv/bin/pip install -c constraints.txt .
 
 FROM python:3.12-slim AS runtime
 

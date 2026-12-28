@@ -66,6 +66,14 @@ def parse_trusted_networks(
     return nets
 
 
+def _is_ip_address(value: str) -> bool:
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return True
+
+
 def is_trusted_proxy(
     remote_ip: str, trusted_networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network]
 ) -> bool:
@@ -90,12 +98,17 @@ def resolve_client_ip(
         # Walk right-to-left to find the first non-trusted-proxy hop
         hops = [h.strip() for h in xff.split(",") if h.strip()]
         for hop in reversed(hops):
+            if not _is_ip_address(hop):
+                # Malformed chain: nothing to the left of this hop can be trusted
+                return peer_ip
             if not is_trusted_proxy(hop, trusted_networks):
                 return hop
-        return hops[0]
+        # Every hop is an internal address: use the one appended by the nearest proxy. The
+        # leftmost entry is client-controlled and would allow unlimited spoofed identities.
+        return hops[-1] if hops else peer_ip
 
     x_real = request.headers.get("X-Real-IP", "").strip()
-    if x_real:
+    if x_real and _is_ip_address(x_real):
         return x_real
     return peer_ip
 
@@ -107,6 +120,9 @@ def extract_route_category(path: str, api_prefix: str = "/api/v1") -> str:
         return "api"
     if len(parts) >= 3 and parts[0] == "candidates" and parts[-1] == "resume":
         return "resume"
+    # Unauthenticated or token-guessing invitation endpoints share the strict credential limits
+    if parts[:2] == ["organizations", "invitations"] and parts[-1] in ("register", "accept"):
+        return "auth"
     return parts[0]
 
 
@@ -120,6 +136,12 @@ def build_privacy_safe_rate_key(
     raw = f"{client_ip}|{actor_identity or 'anon'}|{route_category}"
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
     return f"tip:rl:{route_category}:{digest}"
+
+
+def build_account_rate_key(email: str) -> str:
+    """Login throttle key for one account; only a digest of the address reaches Redis."""
+    digest = hashlib.sha256(email.strip().lower().encode("utf-8")).hexdigest()[:32]
+    return f"tip:rl:login-account:{digest}"
 
 
 class BoundedMemorySlidingWindowLimiter:
@@ -137,10 +159,12 @@ class BoundedMemorySlidingWindowLimiter:
         self._lock = threading.Lock()
         self._buckets: OrderedDict[str, deque[float]] = OrderedDict()
 
-    def check(self, key: str, *, max_requests: int | None = None) -> None:
+    def check(
+        self, key: str, *, max_requests: int | None = None, window_seconds: int | None = None
+    ) -> None:
         limit = max_requests or self.max_requests
         now = time.monotonic()
-        cutoff = now - self.window_seconds
+        cutoff = now - (window_seconds or self.window_seconds)
         with self._lock:
             bucket = self._buckets.get(key)
             if bucket is None:
@@ -177,7 +201,11 @@ class DistributedRateLimiter:
         fail_closed_on_sensitive: bool = True,
         app_env: str = "development",
         redis_client: Any = None,
+        login_per_account: int = 20,
+        login_window_seconds: int = 300,
     ) -> None:
+        self.login_per_account = login_per_account
+        self.login_window_seconds = login_window_seconds
         self.backend = backend
         self.max_requests = max_requests
         self.auth_max_requests = auth_max_requests
@@ -212,14 +240,31 @@ class DistributedRateLimiter:
             return self.auth_max_requests
         return self.max_requests
 
-    def check(self, key: str, *, route_category: str = "api") -> None:
-        limit = self._limit_for_category(route_category)
+    def ping(self) -> bool | None:
+        """Return Redis reachability, or None when the memory backend is in use."""
+        if self.backend != "redis" or self._redis is None:
+            return None
+        try:
+            return bool(self._redis.ping())
+        except (RedisError, OSError, TimeoutError):
+            return False
+
+    def check(
+        self,
+        key: str,
+        *,
+        route_category: str = "api",
+        max_requests: int | None = None,
+        window_seconds: int | None = None,
+    ) -> None:
+        limit = max_requests or self._limit_for_category(route_category)
+        window = window_seconds or self.window_seconds
         if self.backend != "redis" or self._redis is None or self._lua is None:
-            self._memory.check(key, max_requests=limit)
+            self._memory.check(key, max_requests=limit, window_seconds=window)
             return
 
         now_ms = int(time.time() * 1000)
-        window_ms = int(self.window_seconds * 1000)
+        window_ms = int(window * 1000)
         member = f"{now_ms}:{secrets.token_hex(6)}"
         try:
             allowed = int(self._lua(keys=[key], args=[now_ms, window_ms, limit, member]))
@@ -234,7 +279,7 @@ class DistributedRateLimiter:
                     "Rate limiting service is temporarily unavailable for protected endpoints."
                 ) from exc
             # Bounded local fallback for non-sensitive routes
-            self._memory.check(key, max_requests=limit)
+            self._memory.check(key, max_requests=limit, window_seconds=window)
             return
 
         if allowed != 1:

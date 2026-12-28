@@ -32,6 +32,7 @@ from ml.features.ranking_contract import (
     extract_canonical_ranking_features,
     validate_ranking_feature_matrix,
 )
+from ml.inference.errors import ModelVersionNotFoundError
 from ml.models.career_path import CareerPathConfig, CareerPathRecommenderNet
 from ml.models.matching import DualEncoderMatchingModel, MatchingModelConfig
 from ml.models.ranking import RANKING_FEATURE_NAMES, CandidateRankerNet, RankingModelConfig
@@ -180,7 +181,8 @@ class InferenceEngine:
     def _get_or_load(self, model_name: str, version: str | None = None) -> _LoadedArtifact:
         record = self.registry.get_version(model_name, version)
         if record is None:
-            raise RuntimeError(
+            error_type = ModelVersionNotFoundError if version else RuntimeError
+            raise error_type(
                 f"No registered model found for '{model_name}' (version={version or 'active'}). "
                 "Train and register the model first using `python -m ml.training.train`."
             )
@@ -190,7 +192,7 @@ class InferenceEngine:
                 return self._loaded[key]
 
             ckpt_path = self.registry.verify_artifact_integrity(record)
-            payload = torch.load(ckpt_path, map_location=self.device, weights_only=False)
+            payload = torch.load(ckpt_path, map_location=self.device, weights_only=True)
             cfg_dict = payload["model_config"]
 
             tokenizer: TalentTokenizer | None = None
@@ -313,6 +315,40 @@ class InferenceEngine:
         digest = hashlib.sha256(json.dumps(payload_obj, sort_keys=True).encode("utf-8")).hexdigest()[:24]
         return f"{prefix}:{version}:{digest}"
 
+    @staticmethod
+    def _candidate_text(cand: CandidatePayload, norm_skills: list[str]) -> str:
+        return format_candidate_text(
+            current_role=cand.current_role,
+            skills=norm_skills,
+            years_experience=cand.years_experience,
+            education=cand.education_level,
+            summary=cand.summary,
+            certifications=cand.certifications,
+            job_history=cand.job_history,
+        )
+
+    def _normalized_job_skills(self, job: JobPayload) -> tuple[list[str], list[str]]:
+        required = normalize_skill_list(job.required_skills, self.taxonomy)
+        required_set = set(required)
+        preferred = [
+            s
+            for s in normalize_skill_list(job.preferred_skills, self.taxonomy)
+            if s not in required_set
+        ]
+        return required, preferred
+
+    @staticmethod
+    def _job_text(job: JobPayload, required: list[str], preferred: list[str]) -> str:
+        return format_job_text(
+            title=job.title,
+            required_skills=required,
+            preferred_skills=preferred,
+            min_experience_years=job.min_experience_years,
+            education_requirement=job.education_requirement,
+            description=job.description,
+            responsibilities=job.responsibilities,
+        )
+
     def _encode_candidates(
         self, candidates: list[CandidatePayload], artifact: _LoadedArtifact
     ) -> np.ndarray:
@@ -329,44 +365,25 @@ class InferenceEngine:
 
         for idx, cand in enumerate(candidates):
             norm_skills = normalize_skill_list(cand.skills, self.taxonomy)
-            key = self._cache_key(
-                "cand",
-                ver,
-                {
-                    "role": cand.current_role,
-                    "skills": sorted(set(norm_skills)),
-                    "years": round(cand.years_experience, 1),
-                    "edu": cand.education_level,
-                    "summary": cand.summary[:1000],
-                    "certs": sorted(cand.certifications),
-                },
+            text = self._candidate_text(cand, norm_skills)
+            struct = build_candidate_struct_vector(
+                norm_skills,
+                cand.years_experience,
+                cand.education_level,
+                len(cand.certifications),
+                self.taxonomy,
             )
+            # Key on the exact model inputs: a hand-picked field subset served stale embeddings
+            # after edits to fields it omitted (job history, long summaries).
+            key = self._cache_key("cand", ver, {"text": text, "struct": struct})
             cached = self.embedding_cache.get(key)
             if cached is not None:
                 embeddings[idx] = cached
             else:
                 missing_indices.append(idx)
                 missing_keys.append(key)
-                missing_texts.append(
-                    format_candidate_text(
-                        current_role=cand.current_role,
-                        skills=norm_skills,
-                        years_experience=cand.years_experience,
-                        education=cand.education_level,
-                        summary=cand.summary,
-                        certifications=cand.certifications,
-                        job_history=cand.job_history,
-                    )
-                )
-                missing_structs.append(
-                    build_candidate_struct_vector(
-                        norm_skills,
-                        cand.years_experience,
-                        cand.education_level,
-                        len(cand.certifications),
-                        self.taxonomy,
-                    )
-                )
+                missing_texts.append(text)
+                missing_structs.append(struct)
 
         if missing_indices:
             with torch.inference_mode(), torch.amp.autocast(device_type=self.device.type, enabled=self.use_amp):
@@ -394,37 +411,16 @@ class InferenceEngine:
         assert artifact.tokenizer is not None
         ver = artifact.record.version
 
-        req_norm = normalize_skill_list(job.required_skills, self.taxonomy)
-        req_norm_set = set(req_norm)
-        pref_norm = [s for s in normalize_skill_list(job.preferred_skills, self.taxonomy) if s not in req_norm_set]
-        key = self._cache_key(
-            "job",
-            ver,
-            {
-                "title": job.title,
-                "req": sorted(set(req_norm)),
-                "pref": sorted(set(pref_norm)),
-                "min_exp": round(job.min_experience_years, 1),
-                "edu": job.education_requirement,
-                "desc": job.description[:1000],
-            },
+        req_norm, pref_norm = self._normalized_job_skills(job)
+        txt = self._job_text(job, req_norm, pref_norm)
+        struct = build_job_struct_vector(
+            req_norm, pref_norm, job.min_experience_years, job.education_requirement, self.taxonomy
         )
+        key = self._cache_key("job", ver, {"text": txt, "struct": struct})
         cached = self.embedding_cache.get(key)
         if cached is not None:
             return cached
 
-        txt = format_job_text(
-            title=job.title,
-            required_skills=req_norm,
-            preferred_skills=pref_norm,
-            min_experience_years=job.min_experience_years,
-            education_requirement=job.education_requirement,
-            description=job.description,
-            responsibilities=job.responsibilities,
-        )
-        struct = build_job_struct_vector(
-            req_norm, pref_norm, job.min_experience_years, job.education_requirement, self.taxonomy
-        )
         ids, mask = artifact.tokenizer.encode_batch([txt], max_length=model.config.max_length)
         with torch.inference_mode(), torch.amp.autocast(device_type=self.device.type, enabled=self.use_amp):
             emb_t, _ = model.encode_job(
@@ -519,24 +515,11 @@ class InferenceEngine:
         if model.cross_attention is not None and artifact.tokenizer is not None:
             top_k = min(len(candidates), self.max_batch_size)
             top_indices = np.argsort(-sims)[:top_k].tolist()
-            j_txt = format_job_text(
-                title=job.title,
-                required_skills=job.required_skills,
-                preferred_skills=job.preferred_skills,
-                min_experience_years=job.min_experience_years,
-                education_requirement=job.education_requirement,
-                description=job.description,
-                responsibilities=job.responsibilities,
-            )
+            # Same normalized text as the bi-encoder stage (and training)
+            j_txt = self._job_text(job, *self._normalized_job_skills(job))
             c_txts = [
-                format_candidate_text(
-                    current_role=candidates[i].current_role,
-                    skills=candidates[i].skills,
-                    years_experience=candidates[i].years_experience,
-                    education=candidates[i].education_level,
-                    summary=candidates[i].summary,
-                    certifications=candidates[i].certifications,
-                    job_history=candidates[i].job_history,
+                self._candidate_text(
+                    candidates[i], normalize_skill_list(candidates[i].skills, self.taxonomy)
                 )
                 for i in top_indices
             ]
@@ -871,6 +854,14 @@ class InferenceEngine:
             }
 
         return self._run_with_timeout(_execute)
+
+    def reference_scores(self, model_name: str = "matching") -> list[float]:
+        """Held-out scores stored with the active model, used as the drift reference."""
+        try:
+            artifact = self._get_or_load(model_name, None)
+        except (RuntimeError, OSError):
+            return []
+        return [float(s) for s in artifact.extra.get("reference_scores") or []]
 
     def health(self) -> dict[str, Any]:
         gpu_mem = int(torch.cuda.memory_allocated()) if torch.cuda.is_available() else 0

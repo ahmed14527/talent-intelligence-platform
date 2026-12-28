@@ -4,21 +4,24 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Any
+from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field
+
+# Bounded like the inference server's own limit, so a long value is a 422 in every mode
+ModelVersionRef = Annotated[str | None, Field(max_length=64)]
 
 
 class MatchScoreRequest(BaseModel):
     candidate_id: uuid.UUID
     job_id: uuid.UUID
-    model_version: str | None = None
+    model_version: ModelVersionRef = None
 
 
 class BatchMatchRequest(BaseModel):
     job_id: uuid.UUID
     candidate_ids: list[uuid.UUID] = Field(..., min_length=1, max_length=50)
-    model_version: str | None = None
+    model_version: ModelVersionRef = None
     async_execution: bool = False
 
 
@@ -52,8 +55,8 @@ class MatchingRequestOut(BaseModel):
 class RankCandidatesRequest(BaseModel):
     candidate_ids: list[uuid.UUID] | None = Field(default=None, max_length=100)
     limit: int = Field(default=25, ge=1, le=100)
-    matching_model_version: str | None = None
-    ranking_model_version: str | None = None
+    matching_model_version: ModelVersionRef = None
+    ranking_model_version: ModelVersionRef = None
 
 
 class RankedCandidateOut(BaseModel):
@@ -75,13 +78,17 @@ class RankingResponse(BaseModel):
     matching_model_version: str
     ranking_mode: str
     latency_ms: float
+    # Ranking covers at most MAX_RANKING_CANDIDATES profiles; when fewer were scored than are
+    # eligible the list is not the best of the whole organization, and the UI says so.
+    candidates_scored: int = 0
+    candidates_eligible: int = 0
     ranked_candidates: list[RankedCandidateOut]
 
 
 class SkillGapRequest(BaseModel):
     candidate_id: uuid.UUID
     job_id: uuid.UUID
-    model_version: str | None = None
+    model_version: ModelVersionRef = None
 
 
 class SkillGapResponse(BaseModel):
@@ -100,7 +107,7 @@ class SkillGapResponse(BaseModel):
 class CareerPathRequest(BaseModel):
     candidate_id: uuid.UUID
     top_k: int = Field(default=5, ge=1, le=10)
-    model_version: str | None = None
+    model_version: ModelVersionRef = None
 
 
 class CareerPathResponse(BaseModel):

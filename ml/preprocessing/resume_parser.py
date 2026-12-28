@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import io
 import re
+import time
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from xml.etree import ElementTree
+from xml.parsers import expat
 
 from pypdf import PdfReader
-from pypdf.errors import PdfReadError
 
 from ml.datasets.taxonomy import TalentTaxonomy, get_taxonomy
 from ml.preprocessing.text import sanitize_untrusted_text
@@ -21,6 +23,7 @@ MAX_DOCX_SINGLE_ENTRY_BYTES = 5 * 1024 * 1024  # 5 MiB
 MAX_DOCX_ENTRIES = 200
 MAX_DOCX_COMPRESSION_RATIO = 100.0
 MAX_PDF_PAGES = 50
+MAX_PDF_PARSE_SECONDS = 20.0  # checked between pages
 MAX_EXTRACTED_TEXT_CHARS = 100_000
 
 _YEARS_RE = re.compile(r"(\d{1,2}(?:\.\d)?)\+?\s*(?:years?|yrs?)\s+(?:of\s+)?(?:experience|exp)", re.IGNORECASE)
@@ -123,7 +126,46 @@ def _read_bounded_zip_entry(zf: zipfile.ZipFile, entry_name: str, max_bytes: int
     return b"".join(chunks)
 
 
+class _DoctypeFound(Exception):
+    """Internal signal raised from the expat DOCTYPE callback."""
+
+
+def _parse_xml_without_dtd(xml_bytes: bytes) -> ElementTree.Element:
+    """Parse XML, rejecting any DOCTYPE at the parser level.
+
+    A byte search is not enough: a declaration can sit after a long comment or be encoded as
+    UTF-16. Entities can only be declared inside a DOCTYPE, so refusing it covers both XXE and
+    entity expansion.
+    """
+
+    def _reject(*_args: object) -> None:
+        raise _DoctypeFound
+
+    scanner = expat.ParserCreate()
+    scanner.StartDoctypeDeclHandler = _reject
+    try:
+        scanner.Parse(xml_bytes, True)
+    except _DoctypeFound as exc:
+        raise DocumentSecurityError("Disallowed XML DOCTYPE/ENTITY declaration in DOCX.") from exc
+    except (expat.ExpatError, ValueError, LookupError) as exc:
+        raise DocumentSecurityError("Malformed XML inside DOCX document.") from exc
+    try:
+        return ElementTree.fromstring(xml_bytes)  # noqa: S314 - size-bounded, DOCTYPE refused above
+    except (ElementTree.ParseError, ValueError, LookupError) as exc:
+        raise DocumentSecurityError("Malformed XML inside DOCX document.") from exc
+
+
 def _extract_docx_document(content: bytes) -> DocumentExtractionResult:
+    try:
+        return _read_docx(content)
+    except DocumentSecurityError:
+        raise
+    except (zipfile.BadZipFile, zlib.error, NotImplementedError, EOFError, OSError, ValueError, RuntimeError) as exc:
+        # Corrupt entries, CRC failures, and unsupported compression surface while reading
+        raise DocumentSecurityError("Uploaded DOCX is not a readable ZIP archive.") from exc
+
+
+def _read_docx(content: bytes) -> DocumentExtractionResult:
     try:
         zf = zipfile.ZipFile(io.BytesIO(content))
     except zipfile.BadZipFile as exc:
@@ -135,15 +177,7 @@ def _extract_docx_document(content: bytes) -> DocumentExtractionResult:
             raise DocumentSecurityError("DOCX archive is missing required 'word/document.xml'.")
 
         xml_bytes = _read_bounded_zip_entry(zf, "word/document.xml", MAX_DOCX_SINGLE_ENTRY_BYTES)
-        # Reject XML entity / DTD expansion payloads (billion laughs / XXE)
-        head_lower = xml_bytes[:4096].lower()
-        if b"<!doctype" in head_lower or b"<!entity" in head_lower:
-            raise DocumentSecurityError("Disallowed XML DOCTYPE/ENTITY declaration in DOCX.")
-
-        try:
-            root = ElementTree.fromstring(xml_bytes)  # noqa: S314 - bounded + DTD/ENTITY blocked
-        except ElementTree.ParseError as exc:
-            raise DocumentSecurityError("Malformed XML inside DOCX document.") from exc
+        root = _parse_xml_without_dtd(xml_bytes)
 
         texts = [elem.text.strip() for elem in root.iter() if elem.text and elem.text.strip()]
         combined = " ".join(texts)[:MAX_EXTRACTED_TEXT_CHARS]
@@ -151,15 +185,17 @@ def _extract_docx_document(content: bytes) -> DocumentExtractionResult:
 
 
 def _extract_pdf_document(content: bytes) -> DocumentExtractionResult:
+    # pypdf raises many exception types (KeyError, RecursionError, ...) on hostile input, and
+    # the page tree is parsed lazily, so every access is guarded.
     try:
         reader = PdfReader(io.BytesIO(content), strict=False)
-    except (PdfReadError, ValueError, OSError) as exc:
-        raise DocumentSecurityError(f"Malformed or unreadable PDF document: {exc}") from exc
+        encrypted = reader.is_encrypted
+        num_pages = 0 if encrypted else len(reader.pages)
+    except Exception as exc:
+        raise DocumentSecurityError("Malformed or unreadable PDF document.") from exc
 
-    if reader.is_encrypted:
+    if encrypted:
         raise DocumentSecurityError("Encrypted PDF documents are not supported.")
-
-    num_pages = len(reader.pages)
     if num_pages == 0:
         raise DocumentSecurityError("PDF document contains zero pages.")
     if num_pages > MAX_PDF_PAGES:
@@ -169,11 +205,14 @@ def _extract_pdf_document(content: bytes) -> DocumentExtractionResult:
 
     page_texts: list[str] = []
     total_chars = 0
-    for page in reader.pages:
+    deadline = time.monotonic() + MAX_PDF_PARSE_SECONDS
+    for page_index in range(num_pages):
+        if time.monotonic() > deadline:
+            raise DocumentSecurityError("PDF is too complex to process within the time limit.")
         try:
-            txt = (page.extract_text() or "").strip()
+            txt = (reader.pages[page_index].extract_text() or "").strip()
         except Exception as exc:
-            raise DocumentSecurityError(f"Failed to extract PDF page content: {exc}") from exc
+            raise DocumentSecurityError("Failed to extract PDF page content.") from exc
         if txt:
             remaining = MAX_EXTRACTED_TEXT_CHARS - total_chars
             if remaining <= 0:

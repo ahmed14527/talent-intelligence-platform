@@ -1,5 +1,7 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import {
+  ApiError,
   AUTH_CHANNEL_NAME,
   AUTH_EXPIRED_EVENT,
   apiRequest,
@@ -13,6 +15,9 @@ import type { CurrentUser, TokenPairResponse } from '../types/api';
 interface AuthContextValue {
   user: CurrentUser | null;
   loading: boolean;
+  /** Set when the session could not be checked (outage), as opposed to being signed out. */
+  loadError: unknown;
+  reload: () => Promise<void>;
   login: (email: string, password: string) => Promise<void>;
   register: (payload: {
     email: string;
@@ -20,32 +25,57 @@ interface AuthContextValue {
     full_name: string;
     organization_name: string;
   }) => Promise<void>;
+  joinWithInvitation: (payload: { token: string; full_name: string; password: string }) => Promise<void>;
   logout: () => Promise<void>;
   hasPermission: (perm: string) => boolean;
+  hasPlatformPermission: (perm: string) => boolean;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [user, setUser] = useState<CurrentUser | null>(null);
+  const queryClient = useQueryClient();
+  const [user, setUserState] = useState<CurrentUser | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
+  const identity = useRef<string | null>(null);
 
-  const loadMe = async () => {
+  const setUser = useCallback(
+    (next: CurrentUser | null) => {
+      const nextIdentity = next ? `${next.user_id}:${next.organization_id}` : null;
+      if (identity.current !== null && identity.current !== nextIdentity) {
+        // Never show one account's cached data to the next one on this browser
+        queryClient.clear();
+      }
+      identity.current = nextIdentity;
+      setUserState(next);
+    },
+    [queryClient]
+  );
+
+  const loadMe = useCallback(async () => {
+    setLoadError(null);
+    // Without a user yet, stay in the loading state so a retry is not mistaken for being signed out
+    if (identity.current === null) setLoading(true);
     if (!getAccessToken()) {
       setUser(null);
       setLoading(false);
       return;
     }
     try {
-      const me = await apiRequest<CurrentUser>('/auth/me');
-      setUser(me);
-    } catch {
-      clearTokens();
-      setUser(null);
+      setUser(await apiRequest<CurrentUser>('/auth/me'));
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        clearTokens();
+        setUser(null);
+      } else {
+        // Outage or rate limit: keep the tokens and let the user retry
+        setLoadError(err);
+      }
     } finally {
       setLoading(false);
     }
-  };
+  }, [setUser]);
 
   useEffect(() => {
     void loadMe();
@@ -69,7 +99,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       window.removeEventListener(AUTH_EXPIRED_EVENT, onExpired);
       channel?.close();
     };
-  }, []);
+  }, [loadMe, setUser]);
 
   const login = async (email: string, password: string) => {
     const pair = await apiRequest<TokenPairResponse>(
@@ -89,6 +119,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }) => {
     const pair = await apiRequest<TokenPairResponse>(
       '/auth/register',
+      { method: 'POST', body: JSON.stringify(payload) },
+      false
+    );
+    setTokens(pair, 'switched');
+    await loadMe();
+  };
+
+  const joinWithInvitation = async (payload: { token: string; full_name: string; password: string }) => {
+    const pair = await apiRequest<TokenPairResponse>(
+      '/organizations/invitations/register',
       { method: 'POST', body: JSON.stringify(payload) },
       false
     );
@@ -118,9 +158,23 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const hasPermission = (perm: string) => Boolean(user?.permissions.includes(perm));
+  const hasPlatformPermission = (perm: string) => Boolean(user?.platform_permissions?.includes(perm));
 
   return (
-    <AuthContext.Provider value={{ user, loading, login, register, logout, hasPermission }}>
+    <AuthContext.Provider
+      value={{
+        user,
+        loading,
+        loadError,
+        reload: loadMe,
+        login,
+        register,
+        joinWithInvitation,
+        logout,
+        hasPermission,
+        hasPlatformPermission,
+      }}
+    >
       {children}
     </AuthContext.Provider>
   );

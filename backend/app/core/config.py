@@ -8,9 +8,30 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# Substrings that identify template / development secrets shipped in this repository. Any
+# secret containing one of these is public knowledge and must never sign real tokens.
+_PLACEHOLDER_SECRET_MARKERS: tuple[str, ...] = (
+    "dev-only",
+    "dev-compose",
+    "change_me",
+    "changeme",
+    "change-me",
+    "replace-before-production",
+    "replace-in-prod",
+    "insecure",
+)
+_PLACEHOLDER_DB_PASSWORDS: frozenset[str] = frozenset({"", "tip_password", "postgres", "password"})
+
+
+def is_placeholder_secret(value: str) -> bool:
+    """Return True when a secret is a known template value rather than a generated one."""
+    lowered = value.strip().lower()
+    return any(marker in lowered for marker in _PLACEHOLDER_SECRET_MARKERS)
 
 
 class Settings(BaseSettings):
@@ -37,7 +58,7 @@ class Settings(BaseSettings):
         default="dev-only-insecure-secret-key-change-before-production-000000000",
         min_length=32,
     )
-    jwt_algorithm: str = "HS256"
+    jwt_algorithm: Literal["HS256", "HS384", "HS512"] = "HS256"
     access_token_expire_minutes: int = 30
     refresh_token_expire_days: int = 14
     cors_origins: str = "http://localhost:5173,http://localhost:3000"
@@ -48,8 +69,13 @@ class Settings(BaseSettings):
 
     # Database
     database_url: str = "sqlite:///./tip_dev.db"
-    db_pool_size: int = 10
-    db_max_overflow: int = 20
+    # Per *process*: total connections = (pool_size + max_overflow) x processes x replicas and must
+    # stay below PostgreSQL max_connections (default 100).
+    db_pool_size: int = Field(default=5, ge=1, le=100)
+    db_max_overflow: int = Field(default=5, ge=0, le=100)
+    db_pool_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
+    db_pool_recycle_seconds: int = Field(default=1800, ge=30)
+    db_statement_timeout_ms: int = Field(default=30000, ge=0)
     db_echo: bool = False
 
     # Redis & Celery
@@ -73,8 +99,21 @@ class Settings(BaseSettings):
     # Distributed Rate Limiting & Trusted Proxies (F-14)
     rate_limit_backend: Literal["redis", "memory"] = "memory"
     rate_limit_auth_per_minute: int = 30
+    # Password attempts allowed per account (hashed email) per window, across all client IPs.
+    rate_limit_login_per_account: int = Field(default=20, ge=3)
+    rate_limit_login_window_seconds: int = Field(default=300, ge=60)
     rate_limit_fail_closed_in_prod: bool = True
     trusted_proxies: str = "127.0.0.1/32,::1/128"
+
+    # Outbound email (invitation delivery). Disabled until SMTP_HOST is configured.
+    smtp_host: str = ""
+    smtp_port: int = Field(default=587, ge=1, le=65535)
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_from: str = ""
+    smtp_security: Literal["starttls", "ssl", "none"] = "starttls"
+    smtp_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
+    public_base_url: str = "http://localhost:8080"
 
     # Malware Scanning (F-11)
     clamav_enabled: bool = False
@@ -109,6 +148,13 @@ class Settings(BaseSettings):
     max_page_size: int = 100
     max_batch_match_items: int = 50
     max_ranking_candidates: int = 100
+    max_json_body_bytes: int = Field(default=2 * 1024 * 1024, ge=1024)
+
+    # Background maintenance (Celery beat)
+    idempotency_retention_hours: int = Field(default=48, ge=1)
+    idempotency_stale_processing_seconds: int = Field(default=300, ge=60)
+    refresh_token_retention_days: int = Field(default=30, ge=1)
+    matching_request_stale_seconds: int = Field(default=1800, ge=300)
 
     @field_validator("log_level")
     @classmethod
@@ -126,24 +172,41 @@ class Settings(BaseSettings):
                 "celery_visibility_timeout_seconds must exceed celery_task_time_limit_seconds "
                 "to prevent premature duplicate delivery of legitimately running tasks."
             )
-        if self.app_env == "production":
-            if (
-                "dev-only" in self.jwt_secret_key.lower()
-                or "change_me" in self.jwt_secret_key.lower()
-            ):
-                raise ValueError(
-                    "JWT_SECRET_KEY must be set to a strong unique secret in production."
-                )
-            if self.inference_mode == "remote" and (
-                "dev-only" in self.inference_service_secret.lower()
-                or "change_me" in self.inference_service_secret.lower()
-            ):
-                raise ValueError(
-                    "INFERENCE_SERVICE_SECRET must be set to a strong unique secret in production."
-                )
+        if self.app_env in ("staging", "production"):
+            env = self.app_env
+            if is_placeholder_secret(self.jwt_secret_key):
+                raise ValueError(f"JWT_SECRET_KEY must be set to a strong unique secret in {env}.")
+            if self.inference_mode == "remote":
+                if is_placeholder_secret(self.inference_service_secret):
+                    raise ValueError(
+                        f"INFERENCE_SERVICE_SECRET must be set to a strong unique secret in {env}."
+                    )
+                if self.inference_service_secret == self.jwt_secret_key:
+                    raise ValueError("INFERENCE_SERVICE_SECRET must differ from JWT_SECRET_KEY.")
             if self.debug:
-                raise ValueError("DEBUG must be False in production.")
+                raise ValueError(f"DEBUG must be False in {env}.")
+            if "*" in self.cors_origins_list:
+                raise ValueError(f"CORS_ORIGINS must list explicit origins in {env}, not '*'.")
+            if not self.database_url.startswith("sqlite"):
+                password = urlsplit(self.database_url).password or ""
+                if password in _PLACEHOLDER_DB_PASSWORDS:
+                    raise ValueError(f"DATABASE_URL must not use a default database password in {env}.")
         return self
+
+    def deployment_warnings(self) -> list[str]:
+        """Non-fatal misconfigurations that weaken a staging/production deployment."""
+        if self.app_env not in ("staging", "production"):
+            return []
+        warnings: list[str] = []
+        if self.database_url.startswith("sqlite"):
+            warnings.append("SQLite is not a supported production database.")
+        if self.rate_limit_backend == "memory":
+            warnings.append("RATE_LIMIT_BACKEND=memory does not limit across processes or replicas.")
+        if not self.enable_hsts:
+            warnings.append("ENABLE_HSTS is false; enable it once HTTPS ingress is verified.")
+        if not self.smtp_host:
+            warnings.append("SMTP_HOST is unset; invitation emails cannot be delivered.")
+        return warnings
 
     @property
     def trusted_proxies_list(self) -> list[str]:

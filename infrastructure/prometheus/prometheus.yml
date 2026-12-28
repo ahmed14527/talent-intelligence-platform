@@ -5,8 +5,17 @@ global:
 rule_files:
   - /etc/prometheus/alerts.yml
 
+# Extra targets that exist only in some environments (mounted by docker-compose.prod.yml)
+scrape_config_files:
+  - /etc/prometheus/scrape.d/*.yml
+
 scrape_configs:
   - job_name: "talent-intelligence-backend"
     metrics_path: /metrics
     static_configs:
       - targets: ["backend:8000"]
+
+  - job_name: "talent-intelligence-ml-inference"
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["ml-inference:8001"]

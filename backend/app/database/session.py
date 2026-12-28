@@ -27,6 +27,12 @@ def build_engine(settings: Settings | None = None, database_url: str | None = No
     else:
         engine_kwargs["pool_size"] = cfg.db_pool_size
         engine_kwargs["max_overflow"] = cfg.db_max_overflow
+        engine_kwargs["pool_timeout"] = cfg.db_pool_timeout_seconds
+        engine_kwargs["pool_recycle"] = cfg.db_pool_recycle_seconds
+        if url.startswith("postgresql") and cfg.db_statement_timeout_ms > 0:
+            connect_args["options"] = f"-c statement_timeout={cfg.db_statement_timeout_ms}"
+        connect_args["connect_timeout"] = 5
+        engine_kwargs["connect_args"] = connect_args
 
     engine = create_engine(url, **engine_kwargs)
 
@@ -45,10 +51,10 @@ _engine: Engine | None = None
 _session_factory: sessionmaker[Session] | None = None
 
 
-def init_db_engine(database_url: str | None = None) -> Engine:
+def init_db_engine(database_url: str | None = None, settings: Settings | None = None) -> Engine:
     """Initialize global engine and session factory (safe for tests and app startup)."""
     global _engine, _session_factory
-    _engine = build_engine(database_url=database_url)
+    _engine = build_engine(settings=settings, database_url=database_url)
     _session_factory = sessionmaker(
         bind=_engine,
         autoflush=False,

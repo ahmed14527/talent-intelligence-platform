@@ -1,16 +1,39 @@
+# Validate with: promtool check rules alerts.yml
+# Host* rules need node-exporter, which only docker-compose.prod.yml starts.
 groups:
   - name: talent_intelligence_alerts
     rules:
+      - alert: BackendDown
+        expr: |
+          up{job="talent-intelligence-backend"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Backend is not answering metric scrapes"
+          description: "Check container status, then database and Redis reachability."
+
+      - alert: InferenceServiceDown
+        expr: |
+          up{job="talent-intelligence-ml-inference"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "ML inference service is down"
+          description: "Matching, ranking, skill-gap and career-path requests return 503."
+
       - alert: HighAPIErrorRate
         expr: |
           sum(rate(tip_http_requests_total{status_code=~"5.."}[5m]))
-          / clamp_min(sum(rate(tip_http_requests_total[5m])), 1) > 0.05
+            / sum(rate(tip_http_requests_total[5m])) > 0.05
+          and sum(increase(tip_http_requests_total{status_code=~"5.."}[5m])) > 5
         for: 3m
         labels:
           severity: critical
         annotations:
           summary: "Backend 5xx error rate exceeds 5%"
-          description: "More than 5% of API requests are returning 5xx over the last 5 minutes."
+          description: "More than 5% of API requests returned 5xx over 5 minutes."
 
       - alert: HighAPIP95Latency
         expr: |
@@ -20,6 +43,83 @@ groups:
           severity: warning
         annotations:
           summary: "API P95 latency exceeds 500ms SLO"
+
+      - alert: PostgresUnreachable
+        expr: |
+          tip_postgres_up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The API cannot reach PostgreSQL"
+
+      - alert: DatabasePoolSaturated
+        expr: |
+          tip_db_pool_checked_out >= 9
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Database connection pool is nearly exhausted"
+          description: "Default pool is 5 + 5 overflow per API process."
+
+      - alert: RedisUnreachable
+        expr: |
+          tip_redis_up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The API cannot reach Redis"
+          description: "Rate limiting fails closed in production and async matching is unavailable."
+
+      - alert: ClamAVUnreachable
+        expr: |
+          tip_clamav_up == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "ClamAV is unreachable; resume uploads are being rejected"
+
+      - alert: CeleryWorkerStalled
+        expr: |
+          tip_celery_worker_heartbeat_age_seconds > 180
+          or (tip_redis_up == 1 unless on() tip_celery_worker_heartbeat_age_seconds)
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No Celery worker heartbeat for over 3 minutes"
+          description: "Beat, the broker, or every worker has stopped."
+
+      - alert: CeleryQueueBacklog
+        expr: |
+          tip_celery_queue_depth > 100
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "More than 100 background tasks are waiting"
+
+      - alert: CeleryOldestTaskTooOld
+        expr: |
+          tip_celery_oldest_pending_seconds > 300
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A matching batch has been queued for over 5 minutes"
+
+      - alert: MLInferenceFailures
+        expr: |
+          sum(rate(tip_ml_inference_requests_total{status="error"}[5m])) by (model_name)
+            / sum(rate(tip_ml_inference_requests_total[5m])) by (model_name) > 0.05
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "More than 5% of {{ $labels.model_name }} inferences fail"
 
       - alert: HighMLInferenceLatency
         expr: |
@@ -31,10 +131,38 @@ groups:
           summary: "ML inference P95 latency exceeded 300ms for {{ $labels.model_name }}"
 
       - alert: PredictionDistributionDriftCritical
-        expr: tip_ml_drift_score{metric_type="psi"} >= 0.25
+        expr: |
+          tip_ml_matching_drift_psi >= 0.25
         for: 10m
         labels:
           severity: critical
         annotations:
-          summary: "Critical prediction score drift (PSI >= 0.25) on {{ $labels.model_name }}"
-          description: "Investigate input feature shifts and consider retraining/re-calibrating the model."
+          summary: "Critical matching score drift (PSI >= 0.25)"
+          description: "Investigate input feature shifts and consider retraining or re-calibrating the model."
+
+      - alert: HostMemoryLow
+        expr: |
+          node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes < 0.10
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Less than 10% of host memory is available"
+
+      - alert: HostDiskLow
+        expr: |
+          node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"} < 0.15
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Less than 15% of host disk space is free"
+
+      - alert: HostCPUSaturated
+        expr: |
+          1 - avg(rate(node_cpu_seconds_total{mode="idle"}[5m])) > 0.90
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Host CPU has been above 90% for 10 minutes"

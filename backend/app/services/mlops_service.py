@@ -14,12 +14,16 @@ from backend.app.api.deps import AuthContext
 from backend.app.core.exceptions import AuthorizationError, NotFoundError, ValidationAppError
 from backend.app.core.logging import request_id_ctx
 from backend.app.core.security import PlatformPermission
-from backend.app.core.telemetry import ML_DRIFT_SCORE
 from backend.app.models import User
 from backend.app.repositories.talent import AuditRepository, OrganizationRepository
 from ml.inference.engine import InferenceEngine
-from ml.monitoring.drift import run_drift_analysis
-from ml.registry.store import RegistryError
+from ml.monitoring.drift import MIN_DRIFT_SAMPLES, run_drift_analysis
+from ml.registry.store import RegisteredModelRecord, RegistryError
+
+
+def _public_record(record: RegisteredModelRecord) -> dict[str, Any]:
+    """Registry record without the server's absolute filesystem path."""
+    return {**record.to_dict(), "artifact_dir": f"{record.model_name}/{record.version}"}
 
 
 class MLOpsService:
@@ -30,7 +34,7 @@ class MLOpsService:
         self.audit = AuditRepository(db)
 
     def list_models(self, model_name: str | None = None) -> list[dict[str, Any]]:
-        return [rec.to_dict() for rec in self.engine.registry.list_models(model_name)]
+        return [_public_record(rec) for rec in self.engine.registry.list_models(model_name)]
 
     def get_model_detail(self, version_ref: str) -> dict[str, Any]:
         """Look up model by `<model_name>:<version>` or bare `<version>` (defaults to matching)."""
@@ -46,7 +50,7 @@ class MLOpsService:
         history_path = Path(record.artifact_dir) / "training_history.json"
         history = json.loads(history_path.read_text(encoding="utf-8")) if history_path.exists() else []
         return {
-            **record.to_dict(),
+            **_public_record(record),
             "training_history": history,
         }
 
@@ -141,45 +145,44 @@ class MLOpsService:
             },
         )
         self.db.commit()
-        return rec.to_dict()
+        return _public_record(rec)
 
     def get_ml_metrics_and_drift(self, organization_id: uuid.UUID) -> dict[str, Any]:
         logs = self.org_repo.list_inference_logs(organization_id=organization_id, limit=200)
         latencies = [log.latency_ms for log in logs]
         by_model: dict[str, list[float]] = {}
         live_matching_scores: list[float] = []
+        # Only scores of the active version are comparable with its reference distribution
+        active_matching = self.engine.registry.get_version("matching")
 
         for log in logs:
             by_model.setdefault(log.model_name, []).append(log.latency_ms)
-            if log.model_name == "matching":
+            if (
+                log.model_name == "matching"
+                and active_matching is not None
+                and log.model_version == active_matching.version
+            ):
                 scores = (log.prediction_summary_json or {}).get("scores", [])
                 live_matching_scores.extend(float(s) for s in scores)
 
         # Compare live matching scores against registered model reference test scores
         drift_summary: dict[str, Any] | None = None
-        active_matching = self.engine.registry.get_version("matching")
         if active_matching is not None:
-            ref_scores: list[float] = []
-            art = self.engine._loaded.get((active_matching.model_name, active_matching.version))
-            if art is not None:
-                ref_scores = art.extra.get("reference_scores", [])
-            if ref_scores and len(live_matching_scores) >= 2:
+            ref_scores = self.engine.reference_scores("matching")
+            if ref_scores and len(live_matching_scores) >= MIN_DRIFT_SAMPLES:
                 report = run_drift_analysis(
                     model_name="matching",
                     reference_scores=np.array(ref_scores, dtype=np.float64),
                     current_scores=np.array(live_matching_scores, dtype=np.float64),
                 )
                 drift_summary = report.to_dict()
-                ML_DRIFT_SCORE.labels(model_name="matching", metric_type="psi").set(
-                    report.prediction_drift.psi
-                )
             else:
                 drift_summary = {
                     "model_name": "matching",
                     "overall_status": "insufficient_live_samples",
                     "reference_size": len(ref_scores),
                     "current_size": len(live_matching_scores),
-                    "note": "At least 2 live matching inference samples are required to compute PSI/KS drift.",
+                    "note": f"At least {MIN_DRIFT_SAMPLES} live matching scores are required for drift.",
                 }
 
         def _pct(arr: list[float], p: float) -> float:

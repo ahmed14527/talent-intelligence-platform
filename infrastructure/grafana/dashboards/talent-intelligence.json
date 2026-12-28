@@ -2,42 +2,84 @@
   "uid": "tip-overview",
   "title": "Talent Intelligence Platform — API & ML Observability",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "refresh": "15s",
   "panels": [
     {
       "id": 1,
       "type": "timeseries",
       "title": "HTTP Requests / sec",
-      "gridPos": { "x": 0, "y": 0, "w": 12, "h": 8 },
-      "targets": [{ "expr": "sum by (status_code) (rate(tip_http_requests_total[1m]))", "legendFormat": "{{status_code}}" }]
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "sum by (status_code) (rate(tip_http_requests_total[1m]))",
+          "legendFormat": "{{status_code}}"
+        }
+      ]
     },
     {
       "id": 2,
       "type": "timeseries",
       "title": "API Latency P50 / P95 / P99 (s)",
-      "gridPos": { "x": 12, "y": 0, "w": 12, "h": 8 },
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
       "targets": [
-        { "expr": "histogram_quantile(0.50, sum(rate(tip_http_request_latency_seconds_bucket[5m])) by (le))", "legendFormat": "P50" },
-        { "expr": "histogram_quantile(0.95, sum(rate(tip_http_request_latency_seconds_bucket[5m])) by (le))", "legendFormat": "P95" },
-        { "expr": "histogram_quantile(0.99, sum(rate(tip_http_request_latency_seconds_bucket[5m])) by (le))", "legendFormat": "P99" }
+        {
+          "expr": "histogram_quantile(0.50, sum(rate(tip_http_request_latency_seconds_bucket[5m])) by (le))",
+          "legendFormat": "P50"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum(rate(tip_http_request_latency_seconds_bucket[5m])) by (le))",
+          "legendFormat": "P95"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum(rate(tip_http_request_latency_seconds_bucket[5m])) by (le))",
+          "legendFormat": "P99"
+        }
       ]
     },
     {
       "id": 3,
       "type": "timeseries",
       "title": "ML Inference Latency P95 by Model (s)",
-      "gridPos": { "x": 0, "y": 8, "w": 12, "h": 8 },
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
       "targets": [
-        { "expr": "histogram_quantile(0.95, sum(rate(tip_ml_inference_latency_seconds_bucket[5m])) by (le, model_name))", "legendFormat": "{{model_name}}" }
+        {
+          "expr": "histogram_quantile(0.95, sum(rate(tip_ml_inference_latency_seconds_bucket[5m])) by (le, model_name))",
+          "legendFormat": "{{model_name}}"
+        }
       ]
     },
     {
       "id": 4,
       "type": "gauge",
       "title": "Prediction Score Drift (PSI)",
-      "gridPos": { "x": 12, "y": 8, "w": 12, "h": 8 },
-      "targets": [{ "expr": "tip_ml_drift_score{metric_type=\"psi\"}", "legendFormat": "{{model_name}}" }],
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "tip_ml_matching_drift_psi",
+          "legendFormat": "matching PSI"
+        }
+      ],
       "fieldConfig": {
         "defaults": {
           "min": 0,
@@ -45,13 +87,221 @@
           "thresholds": {
             "mode": "absolute",
             "steps": [
-              { "color": "green", "value": null },
-              { "color": "yellow", "value": 0.1 },
-              { "color": "red", "value": 0.25 }
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 0.1
+              },
+              {
+                "color": "red",
+                "value": 0.25
+              }
             ]
           }
         }
       }
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Dependencies",
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 24,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "DOWN",
+                  "color": "red"
+                },
+                "1": {
+                  "text": "UP",
+                  "color": "green"
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "up{job=\"talent-intelligence-backend\"}",
+          "legendFormat": "backend"
+        },
+        {
+          "refId": "B",
+          "expr": "up{job=\"talent-intelligence-ml-inference\"}",
+          "legendFormat": "inference"
+        },
+        {
+          "refId": "C",
+          "expr": "tip_postgres_up",
+          "legendFormat": "postgres"
+        },
+        {
+          "refId": "D",
+          "expr": "tip_redis_up",
+          "legendFormat": "redis"
+        },
+        {
+          "refId": "E",
+          "expr": "tip_clamav_up",
+          "legendFormat": "clamav"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Celery queue",
+      "gridPos": {
+        "x": 0,
+        "y": 20,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "tip_celery_queue_depth",
+          "legendFormat": "waiting"
+        },
+        {
+          "refId": "B",
+          "expr": "tip_celery_unacked_tasks",
+          "legendFormat": "in progress"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Oldest queued batch / worker heartbeat age",
+      "gridPos": {
+        "x": 12,
+        "y": 20,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "tip_celery_oldest_pending_seconds",
+          "legendFormat": "oldest batch"
+        },
+        {
+          "refId": "B",
+          "expr": "tip_celery_worker_heartbeat_age_seconds",
+          "legendFormat": "heartbeat age"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "ML inference failures / sec",
+      "gridPos": {
+        "x": 0,
+        "y": 28,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (model_name) (rate(tip_ml_inference_requests_total{status=\"error\"}[5m]))",
+          "legendFormat": "{{model_name}}"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Database connections in use (scraped process)",
+      "gridPos": {
+        "x": 12,
+        "y": 28,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "tip_db_pool_checked_out",
+          "legendFormat": "checked out"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Host resources (production overlay)",
+      "gridPos": {
+        "x": 0,
+        "y": 36,
+        "w": 24,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "1 - avg(rate(node_cpu_seconds_total{mode=\"idle\"}[5m]))",
+          "legendFormat": "CPU"
+        },
+        {
+          "refId": "B",
+          "expr": "1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes",
+          "legendFormat": "memory"
+        },
+        {
+          "refId": "C",
+          "expr": "1 - node_filesystem_avail_bytes{mountpoint=\"/\"} / node_filesystem_size_bytes{mountpoint=\"/\"}",
+          "legendFormat": "disk"
+        }
+      ]
     }
   ]
 }

@@ -61,7 +61,9 @@ def _serialize_request(req: MatchingRequest) -> MatchingRequestOut:
 @router.post("/score", response_model=MatchResultOut)
 def score_single(
     payload: MatchScoreRequest,
-    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    idempotency_key: str | None = Header(
+        default=None, alias="Idempotency-Key", min_length=1, max_length=128
+    ),
     auth: AuthContext = Depends(require_permission(Permission.MATCHING_RUN)),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
@@ -81,6 +83,7 @@ def score_single(
             candidate_id=payload.candidate_id,
             job_id=payload.job_id,
             model_version=payload.model_version,
+            commit=False,
         )
         out = _serialize_result(res)
         svc.complete_idempotency(reservation_id, 200, out.model_dump(mode="json"))
@@ -93,7 +96,9 @@ def score_single(
 @router.post("/batch", response_model=MatchingRequestOut)
 def score_batch(
     payload: BatchMatchRequest,
-    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    idempotency_key: str | None = Header(
+        default=None, alias="Idempotency-Key", min_length=1, max_length=128
+    ),
     auth: AuthContext = Depends(require_permission(Permission.MATCHING_RUN)),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
@@ -114,8 +119,13 @@ def score_batch(
             candidate_ids=payload.candidate_ids,
             model_version=payload.model_version,
             async_execution=payload.async_execution,
+            commit=False,
+            reservation_id=reservation_id,
+            serialize=lambda row: _serialize_request(row).model_dump(mode="json"),
         )
         out = _serialize_request(req_row)
+        if payload.async_execution:
+            return out  # already committed, with its idempotent response, before publishing
         svc.complete_idempotency(reservation_id, 200, out.model_dump(mode="json"))
         return out
     except Exception:

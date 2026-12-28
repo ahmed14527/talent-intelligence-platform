@@ -1,22 +1,39 @@
 import React from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
-import { Briefcase, Cpu, GitCompare, Info, Users } from 'lucide-react';
+import { Briefcase, Cpu, GitCompare, Users } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import type { DashboardOverview } from '../types/api';
-import { EmptyState, ErrorAlert, LoadingSkeleton } from '../components/StateViews';
+import { EmptyState, ErrorAlert, LoadingSkeleton, Notice, PageHeader } from '../components/StateViews';
+import { useI18n } from '../i18n/I18nContext';
+
+const StatCard: React.FC<{ label: string; icon: typeof Users; note?: string; children: React.ReactNode }> = ({
+  label,
+  icon: Icon,
+  note,
+  children,
+}) => (
+  <div className="card flex items-center justify-between">
+    <div>
+      <p className="text-muted text-xs font-medium">{label}</p>
+      <p className="mt-1 text-2xl font-bold">{children}</p>
+      {note && <p className="text-muted text-xs">{note}</p>}
+    </div>
+    <Icon aria-hidden className="h-8 w-8 text-brand-600 dark:text-brand-400" />
+  </div>
+);
 
 export const OverviewPage: React.FC = () => {
+  const { t, number, percent, errorText } = useI18n();
   const { data, isLoading, error, refetch } = useQuery({
     queryKey: ['overview'],
     queryFn: () => apiRequest<DashboardOverview>('/organizations/overview'),
   });
 
   if (isLoading) return <LoadingSkeleton rows={6} />;
-  if (error) return <ErrorAlert message={(error as Error).message} onRetry={() => void refetch()} />;
+  if (error) return <ErrorAlert message={errorText(error)} onRetry={() => void refetch()} />;
   if (!data) return null;
 
-  const hasSynthetic = data.data_origins_present.includes('synthetic');
   const chartData = data.recent_matches
     .slice()
     .reverse()
@@ -25,85 +42,83 @@ export const OverviewPage: React.FC = () => {
       confidence: Number((m.calibrated_confidence * 100).toFixed(1)),
       similarity: Number((m.similarity_score * 100).toFixed(1)),
     }));
+  const average = data.avg_calibrated_confidence;
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-bold">Executive Overview</h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400">
-            Live workspace metrics for {data.organization_name}
-          </p>
-        </div>
-        {hasSynthetic && (
-          <div className="flex items-center gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-medium text-amber-800 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-200">
-            <Info className="h-4 w-4" />
-            Contains clearly labeled synthetic development records
-          </div>
-        )}
-      </div>
+      <PageHeader
+        title={t('overview.title')}
+        subtitle={t('overview.subtitle', { org: data.organization_name })}
+        action={
+          data.data_origins_present.includes('synthetic') && (
+            <Notice tone="warning">{t('overview.synthetic')}</Notice>
+          )
+        }
+      />
 
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <div className="card flex items-center justify-between">
-          <div>
-            <p className="text-xs font-medium uppercase text-slate-500">Candidates</p>
-            <p className="mt-1 text-2xl font-bold">{data.candidates_count}</p>
-          </div>
-          <Users className="h-8 w-8 text-brand-600/70" />
-        </div>
-        <div className="card flex items-center justify-between">
-          <div>
-            <p className="text-xs font-medium uppercase text-slate-500">Open Jobs</p>
-            <p className="mt-1 text-2xl font-bold">
-              {data.open_jobs_count} <span className="text-sm font-normal text-slate-400">/ {data.jobs_count}</span>
-            </p>
-          </div>
-          <Briefcase className="h-8 w-8 text-emerald-600/70" />
-        </div>
-        <div className="card flex items-center justify-between">
-          <div>
-            <p className="text-xs font-medium uppercase text-slate-500">Matching Runs</p>
-            <p className="mt-1 text-2xl font-bold">{data.matching_runs_count}</p>
-            <p className="text-xs text-slate-500">
-              Avg calibrated confidence:{' '}
-              {data.avg_calibrated_confidence !== null
-                ? `${(data.avg_calibrated_confidence * 100).toFixed(1)}%`
-                : 'N/A'}
-            </p>
-          </div>
-          <GitCompare className="h-8 w-8 text-indigo-600/70" />
-        </div>
-        <div className="card flex items-center justify-between">
-          <div>
-            <p className="text-xs font-medium uppercase text-slate-500">Registered Models</p>
-            <p className="mt-1 text-2xl font-bold">{data.active_models_count}</p>
-          </div>
-          <Cpu className="h-8 w-8 text-purple-600/70" />
-        </div>
+        <StatCard label={t('nav.candidates')} icon={Users}>
+          {number(data.candidates_count)}
+        </StatCard>
+        <StatCard label={t('overview.openJobs')} icon={Briefcase}>
+          {number(data.open_jobs_count)}{' '}
+          <span className="text-muted text-sm font-normal">
+            {t('overview.ofTotal', { total: number(data.jobs_count) })}
+          </span>
+        </StatCard>
+        <StatCard
+          label={t('overview.runs')}
+          icon={GitCompare}
+          note={t('overview.avgConfidence', {
+            value: average !== null ? percent(average) : t('overview.notAvailable'),
+          })}
+        >
+          {number(data.matching_runs_count)}
+        </StatCard>
+        <StatCard label={t('overview.models')} icon={Cpu}>
+          {number(data.active_models_count)}
+        </StatCard>
       </div>
 
-      <div className="card">
-        <h2 className="mb-4 text-base font-semibold">Recent Calibrated Confidence vs Raw Similarity (%)</h2>
-        {chartData.length === 0 ? (
-          <EmptyState
-            title="No matching inferences recorded yet"
-            description="Run candidate-job matching or ranking to populate real-time inference telemetry."
-          />
-        ) : (
-          <div className="h-64 w-full">
+      {chartData.length === 0 ? (
+        <EmptyState title={t('overview.emptyTitle')} description={t('overview.emptyBody')} />
+      ) : (
+        <div className="card">
+          <h2 className="mb-4 text-base font-semibold">{t('overview.chartTitle')}</h2>
+          <div className="h-64 w-full" dir="ltr" aria-hidden>
             <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={chartData}>
+              <BarChart data={chartData} accessibilityLayer={false}>
                 <CartesianGrid strokeDasharray="3 3" opacity={0.2} />
                 <XAxis dataKey="name" />
                 <YAxis domain={[0, 100]} />
                 <Tooltip />
-                <Bar dataKey="confidence" name="Calibrated Confidence (%)" fill="#4f46e5" radius={[4, 4, 0, 0]} />
-                <Bar dataKey="similarity" name="Raw Cosine Similarity (%)" fill="#94a3b8" radius={[4, 4, 0, 0]} />
+                <Bar dataKey="confidence" name={t('overview.confidence')} fill="#4f46e5" radius={[4, 4, 0, 0]} />
+                <Bar dataKey="similarity" name={t('overview.similarity')} fill="#94a3b8" radius={[4, 4, 0, 0]} />
               </BarChart>
             </ResponsiveContainer>
           </div>
-        )}
-      </div>
+          {/* Same data for screen readers, which cannot use the drawing */}
+          <table className="sr-only">
+            <caption>{t('overview.chartTitle')}</caption>
+            <thead>
+              <tr>
+                <th scope="col">#</th>
+                <th scope="col">{t('overview.confidence')}</th>
+                <th scope="col">{t('overview.similarity')}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {chartData.map((row) => (
+                <tr key={row.name}>
+                  <th scope="row">{row.name}</th>
+                  <td>{row.confidence}</td>
+                  <td>{row.similarity}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   );
 };

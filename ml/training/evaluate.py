@@ -78,7 +78,7 @@ def evaluate_registered_model(
             assert_split_integrity(bundle, effective_strategy)
             split_id = split_manifest.split_fingerprint_sha256
 
-            payload = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+            payload = torch.load(ckpt_path, map_location="cpu", weights_only=True)
             taxonomy = get_taxonomy()
 
             if model_name == "matching":
@@ -132,7 +132,7 @@ def evaluate_registered_model(
                     m_rec = registry.get_version("matching", upstream_ver)
                     if m_rec is not None:
                         m_ckpt = registry.verify_artifact_integrity(m_rec, check_manifest=False)
-                        m_payload = torch.load(m_ckpt, map_location="cpu", weights_only=False)
+                        m_payload = torch.load(m_ckpt, map_location="cpu", weights_only=True)
                         m_cfg = MatchingModelConfig(**m_payload["model_config"])
                         m_model = DualEncoderMatchingModel(m_cfg)
                         m_model.load_state_dict(m_payload["model_state_dict"])

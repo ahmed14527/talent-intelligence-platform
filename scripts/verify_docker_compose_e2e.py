@@ -20,6 +20,7 @@ backend, celery-worker, mlflow, frontend, nginx):
 from __future__ import annotations
 
 import json
+import os
 import statistics
 import time
 import uuid
@@ -29,7 +30,7 @@ from typing import Any
 
 import httpx
 
-BASE_URL = "http://127.0.0.1:8080"
+BASE_URL = os.getenv("E2E_BASE_URL", "http://127.0.0.1:8080")
 
 
 def _percentile(values: list[float], pct: float) -> float:
@@ -185,7 +186,7 @@ def main() -> None:
         )
         assert b1.status_code == 200, f"Async batch failed: {b1.status_code} {b1.text}"
         b1_body = b1.json()
-        req_id = b1_body["request_id"]
+        req_id = b1_body["id"]
 
         # Poll until Celery worker finishes
         final_status = b1_body["status"]
@@ -208,7 +209,7 @@ def main() -> None:
             json={"job_id": job_id, "candidate_ids": cands, "async_execution": True},
         )
         assert b2.status_code == 200
-        assert b2.json()["request_id"] == req_id
+        assert b2.json()["id"] == req_id
 
         report["checks"]["async_celery_redis_idempotency"] = {
             "status": "PASS",
@@ -217,7 +218,7 @@ def main() -> None:
             "final_status": final_status,
             "result_count": len(final_body.get("results", [])),
             "celery_roundtrip_ms": celery_elapsed_ms,
-            "idempotent_replay_same_request_id": b2.json()["request_id"] == req_id,
+            "idempotent_replay_same_request_id": b2.json()["id"] == req_id,
         }
 
         # 6. Live concurrent latency probe (32 requests across 8 threads)

@@ -20,6 +20,7 @@ from backend.app.core.security import (
     generate_refresh_token,
     hash_password,
     hash_token,
+    verify_dummy_password,
     verify_password,
 )
 from backend.app.models import Membership, Organization, RefreshToken, User
@@ -124,7 +125,10 @@ class AuthService:
     ) -> TokenPairResponse:
         norm_email = email.strip().lower()
         user = self.db.scalar(select(User).where(User.email == norm_email))
-        if user is None or not user.is_active or not verify_password(password, user.password_hash):
+        if user is None:
+            verify_dummy_password(password)
+            raise AuthenticationError("Invalid email or password.")
+        if not verify_password(password, user.password_hash) or not user.is_active:
             raise AuthenticationError("Invalid email or password.")
 
         stmt = (
@@ -156,12 +160,47 @@ class AuthService:
         self.db.commit()
         return token_pair
 
+    def _lock_user_sessions(self, user_id: uuid.UUID) -> None:
+        """Serialize refresh, logout, and member removal for one user (PostgreSQL row lock).
+
+        Without it a rotation in flight can insert a new token *after* the family was revoked,
+        leaving a live session behind a logout or membership removal.
+        """
+        self.db.execute(select(User.id).where(User.id == user_id).with_for_update(key_share=True))
+
+    def revoke_organization_sessions(self, user_id: uuid.UUID, organization_id: uuid.UUID) -> None:
+        """Revoke every live refresh token of a user in one organization (no commit)."""
+        self._lock_user_sessions(user_id)
+        self.db.execute(
+            update(RefreshToken)
+            .where(
+                RefreshToken.user_id == user_id,
+                RefreshToken.organization_id == organization_id,
+                RefreshToken.revoked_at.is_(None),
+            )
+            .values(revoked_at=datetime.now(UTC))
+            .execution_options(synchronize_session=False)
+        )
+
+    def _revoke_family(self, family_id: uuid.UUID, now: datetime) -> int:
+        result = cast(
+            CursorResult[Any],
+            self.db.execute(
+                update(RefreshToken)
+                .where(RefreshToken.family_id == family_id, RefreshToken.revoked_at.is_(None))
+                .values(revoked_at=now)
+                .execution_options(synchronize_session=False)
+            ),
+        )
+        return int(result.rowcount or 0)
+
     def refresh(self, raw_refresh_token: str, ip_address: str | None = None) -> TokenPairResponse:
         digest = hash_token(raw_refresh_token)
         token_row = self.db.scalar(select(RefreshToken).where(RefreshToken.token_hash == digest))
         if token_row is None:
             raise AuthenticationError("Invalid refresh token.")
 
+        self._lock_user_sessions(token_row.user_id)
         now = datetime.now(UTC)
         # Check expiration before atomic consumption
         expires_at = token_row.expires_at
@@ -190,14 +229,7 @@ class AuthService:
         )
         if (consumed.rowcount or 0) != 1:
             # Refresh token reuse or concurrent race detected: revoke entire family atomically
-            self.db.execute(
-                update(RefreshToken)
-                .where(
-                    RefreshToken.family_id == token_row.family_id,
-                    RefreshToken.revoked_at.is_(None),
-                )
-                .values(revoked_at=now)
-            )
+            self._revoke_family(token_row.family_id, now)
             self.audit.record(
                 organization_id=token_row.organization_id,
                 actor_user_id=token_row.user_id,
@@ -219,7 +251,9 @@ class AuthService:
             )
         )
         if user is None or not user.is_active or org is None or not org.is_active or membership is None:
-            self.db.rollback()
+            # The session can never be valid again: consume it rather than leaving it reusable
+            self._revoke_family(token_row.family_id, now)
+            self.db.commit()
             raise AuthenticationError("User or organization membership is no longer active.")
 
         token_pair, new_rt = self._issue_token_pair(
@@ -240,13 +274,16 @@ class AuthService:
                 RefreshToken.token_hash == digest, RefreshToken.user_id == actor_user_id
             )
         )
-        if token_row is not None and token_row.revoked_at is None:
-            token_row.revoked_at = datetime.now(UTC)
+        if token_row is None:
+            return
+        # Revoke the whole family: another tab may already have rotated the presented token
+        self._lock_user_sessions(token_row.user_id)
+        if self._revoke_family(token_row.family_id, datetime.now(UTC)) > 0:
             self.audit.record(
                 organization_id=organization_id,
                 actor_user_id=actor_user_id,
                 action="auth.logout",
-                resource_type="refresh_token",
-                resource_id=str(token_row.id),
+                resource_type="refresh_token_family",
+                resource_id=str(token_row.family_id),
             )
-            self.db.commit()
+        self.db.commit()

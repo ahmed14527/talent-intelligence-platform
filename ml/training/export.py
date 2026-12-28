@@ -21,6 +21,7 @@ def export_model_bundle(
     registry_dir: str = "./models_store",
     output_dir: str = "./artifacts/exports",
     promote: bool = False,
+    approver_id: str | None = None,
 ) -> Path:
     registry = ModelRegistry(registry_dir)
     record = registry.get_version(model_name, model_version)
@@ -32,7 +33,7 @@ def export_model_bundle(
         record = registry.promote_to_production(
             record.model_name,
             record.version,
-            approver_id="cli_export_operator",
+            approver_id=approver_id,
             reason="cli_export_promotion",
         )
 
@@ -51,7 +52,12 @@ def main() -> None:
     parser.add_argument("--registry-dir", type=str, default="./models_store")
     parser.add_argument("--output-dir", type=str, default="./artifacts/exports")
     parser.add_argument("--promote", action="store_true", help="Promote version to production stage")
+    parser.add_argument(
+        "--approver-id", type=str, default=None, help="Accountable approver; required with --promote"
+    )
     args = parser.parse_args()
+    if args.promote and not args.approver_id:
+        parser.error("--promote requires --approver-id")
 
     dest = export_model_bundle(
         model_name=args.model_name,
@@ -59,6 +65,7 @@ def main() -> None:
         registry_dir=args.registry_dir,
         output_dir=args.output_dir,
         promote=args.promote,
+        approver_id=args.approver_id,
     )
     print(json.dumps({"exported_to": str(dest.resolve())}, indent=2))
 

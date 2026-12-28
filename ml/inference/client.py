@@ -16,6 +16,7 @@ import httpx
 from backend.app.core.logging import request_id_ctx
 from backend.app.core.service_auth import create_inference_service_token
 from ml.inference.engine import CandidatePayload, JobPayload
+from ml.inference.errors import InferenceUnavailableError, ModelVersionNotFoundError
 from ml.registry.store import ModelRegistry
 
 
@@ -79,11 +80,19 @@ class RemoteInferenceClient:
         except httpx.TimeoutException as exc:
             raise TimeoutError(f"Remote inference service timed out on {path}.") from exc
         except httpx.HTTPError as exc:
-            raise RuntimeError(f"Remote inference service unreachable on {path}: {exc}") from exc
+            raise InferenceUnavailableError(
+                f"Remote inference service unreachable on {path}: {type(exc).__name__}"
+            ) from exc
 
+        if resp.status_code == 404:
+            raise ModelVersionNotFoundError("Requested model version is not registered.")
+        if resp.status_code == 504:
+            raise TimeoutError(f"Remote inference exceeded its time limit on {path}.")
+        if resp.status_code >= 500 or resp.status_code == 429:
+            raise InferenceUnavailableError(f"Remote inference error ({resp.status_code}) on {path}.")
         if resp.status_code >= 400:
-            detail = resp.text[:300]
-            raise RuntimeError(f"Remote inference error ({resp.status_code}) on {path}: {detail}")
+            # The body may echo candidate data, so only the status is reported
+            raise RuntimeError(f"Remote inference rejected the request ({resp.status_code}) on {path}.")
         data: dict[str, Any] = resp.json()
         return data
 
@@ -104,6 +113,17 @@ class RemoteInferenceClient:
             return {"ready": False, "mode": "remote", "status_code": resp.status_code}
         except httpx.HTTPError as exc:
             return {"ready": False, "mode": "remote", "error": type(exc).__name__}
+
+    def reference_scores(self, model_name: str = "matching") -> list[float]:
+        try:
+            resp = self._client.get(
+                f"/v1/models/{model_name}/reference-scores", headers=self._auth_headers()
+            )
+            if resp.status_code != 200:
+                return []
+            return [float(s) for s in resp.json().get("scores", [])]
+        except httpx.HTTPError:
+            return []
 
     def score_match(
         self,

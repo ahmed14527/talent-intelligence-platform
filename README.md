@@ -92,7 +92,7 @@ uvicorn backend.app.main:app --host 127.0.0.1 --port 8000 --reload
 
 # Terminal 2 — Frontend Dashboard (http://localhost:5173)
 cd frontend
-npm install
+npm ci
 npm run dev
 ```
 
@@ -174,10 +174,15 @@ docker compose down -v
 export POSTGRES_PASSWORD="replace-with-strong-db-password"
 export JWT_SECRET_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
 export INFERENCE_SERVICE_SECRET="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
+export GRAFANA_ADMIN_PASSWORD="replace-with-strong-password"
+export CORS_ORIGINS="https://tip.example.com"
+export PUBLIC_BASE_URL="https://tip.example.com"
 
 docker compose -f docker-compose.yml -f docker-compose.prod.yml build backend frontend
 docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --force-recreate
 ```
+
+See [PRODUCTION_DEPLOYMENT_RUNBOOK.md](PRODUCTION_DEPLOYMENT_RUNBOOK.md) for backup, restore, upgrade, and incident steps, and [PRODUCTION_READINESS_STATUS.md](PRODUCTION_READINESS_STATUS.md) for what is still open.
 
 ### 6. GPU Inference Overlay (NVIDIA CUDA 12.4)
 ```bash

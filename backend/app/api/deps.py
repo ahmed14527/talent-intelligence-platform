@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from backend.app.core.config import Settings, get_settings
 from backend.app.core.exceptions import AuthenticationError, AuthorizationError
 from backend.app.core.logging import request_id_ctx, tenant_id_ctx
+from backend.app.core.rate_limit import resolve_client_ip
 from backend.app.core.security import (
     Permission,
     PlatformPermission,
@@ -47,7 +48,12 @@ class AuthContext:
         return self.is_platform_admin and permission in self.platform_permissions
 
 
-def get_current_auth(
+def get_client_ip(request: Request) -> str:
+    """Client address with the same trusted-proxy rules used by the rate limiter."""
+    return resolve_client_ip(request, getattr(request.app.state, "trusted_networks", []))
+
+
+def _load_auth_context(
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
@@ -78,7 +84,6 @@ def get_current_auth(
         raise AuthenticationError("User session or organization membership is inactive.")
 
     user, membership, org = row
-    tenant_id_ctx.set(str(org.id))
     is_platform_admin = bool(user.is_platform_admin)
     return AuthContext(
         user_id=user.id,
@@ -90,6 +95,19 @@ def get_current_auth(
         is_platform_admin=is_platform_admin,
         platform_permissions=get_platform_permissions(is_platform_admin),
     )
+
+
+async def get_current_auth(
+    request: Request, auth: AuthContext = Depends(_load_auth_context)
+) -> AuthContext:
+    """Expose the verified tenant to logs.
+
+    Deliberately async: a context variable set in a sync dependency is lost because each sync
+    callable runs in its own copied context. `request.state` carries it out to the middleware.
+    """
+    tenant_id_ctx.set(str(auth.organization_id))
+    request.state.tenant_id = str(auth.organization_id)
+    return auth
 
 
 def require_permission(permission: Permission) -> Callable[[AuthContext], AuthContext]:

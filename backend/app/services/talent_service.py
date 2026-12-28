@@ -7,7 +7,8 @@ import uuid
 from pathlib import Path
 from typing import Any, cast
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import Text, delete, select, update
+from sqlalchemy import cast as cast_sql
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
@@ -18,15 +19,18 @@ from backend.app.core.exceptions import (
     ServiceUnavailableError,
     ValidationAppError,
 )
+from backend.app.core.logging import get_logger
 from backend.app.core.security import MalwareScanner, validate_upload_magic_bytes
 from backend.app.models import (
     Candidate,
     CandidateEducation,
     CandidateExperience,
     CandidateSkill,
+    IdempotencyKey,
     Job,
     JobRequirement,
     MatchingResult,
+    Recommendation,
 )
 from backend.app.repositories.talent import AuditRepository, CandidateRepository, JobRepository
 from backend.app.schemas.talent import (
@@ -38,7 +42,9 @@ from backend.app.schemas.talent import (
 )
 from ml.datasets.taxonomy import get_taxonomy
 from ml.preprocessing.resume_parser import (
+    DocumentExtractionResult,
     DocumentSecurityError,
+    ParsedResume,
     extract_document,
     parse_resume_text,
 )
@@ -47,6 +53,8 @@ from ml.preprocessing.skill_extractor import (
     parse_job_description,
 )
 from ml.preprocessing.text import sanitize_untrusted_text
+
+logger = get_logger(__name__)
 
 
 class CandidateService:
@@ -291,6 +299,10 @@ class CandidateService:
         content: bytes,
     ) -> ResumeUploadResponse:
         cand = self.get(organization_id, candidate_id)
+        if cand.is_anonymized:
+            raise ConflictError("Resumes cannot be uploaded to an anonymized candidate.")
+        # Return the pooled connection: scanning and parsing below can take many seconds
+        self.db.commit()
 
         if len(content) == 0:
             raise ValidationAppError("Uploaded resume file is empty.")
@@ -372,11 +384,77 @@ class CandidateService:
             # Persist approved file using opaque UUID path (prevents path traversal)
             org_upload_dir = self.settings.upload_storage_dir / str(organization_id)
             org_upload_dir.mkdir(parents=True, exist_ok=True)
-            stored_path = org_upload_dir / f"{cand.id}_{uuid.uuid4().hex[:8]}{ext}"
-            stored_path.write_bytes(content)
+            stored_path = org_upload_dir / f"{cand.id}_{uuid.uuid4().hex}{ext}"
         finally:
             if quarantine_path is not None:
                 quarantine_path.unlink(missing_ok=True)
+
+        try:
+            stored_path.write_bytes(content)
+            added_skills, previous_path = self._apply_parsed_resume(
+                organization_id,
+                actor_user_id,
+                candidate_id,
+                safe_name=safe_name,
+                stored_path=stored_path,
+                parsed=parsed,
+                doc_res=doc_res,
+                scanner_name=scan_res.scanner_name,
+                size_bytes=len(content),
+            )
+        except BaseException:
+            # Nothing references the new file unless the transaction committed
+            self.db.rollback()
+            self._remove_stored_file(stored_path)
+            raise
+        if previous_path is not None:
+            self._remove_stored_file(previous_path)
+
+        warnings = list(doc_res.warnings)
+        if parsed.prompt_injection_flags:
+            warnings.append("Suspicious instruction-override pattern filtered from uploaded document.")
+
+        logger.info("Resume ingested", extra={"extra_data": {"added_skills": added_skills}})
+        return ResumeUploadResponse(
+            candidate_id=cand.id,
+            filename=safe_name,
+            extracted_skills_count=len(parsed.extracted_skills),
+            estimated_years_experience=parsed.estimated_years_experience,
+            detected_education=parsed.detected_education,
+            security_warnings=warnings,
+            status="requires_ocr" if parsed.requires_ocr else "parsed",
+        )
+
+    def _remove_stored_file(self, path: Path) -> None:
+        """Delete a stored resume; leftovers are collected by the orphan-upload maintenance task."""
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.error(
+                "Could not delete stored resume file",
+                extra={"extra_data": {"error": type(exc).__name__}},
+            )
+
+    def _apply_parsed_resume(
+        self,
+        organization_id: uuid.UUID,
+        actor_user_id: uuid.UUID,
+        candidate_id: uuid.UUID,
+        *,
+        safe_name: str,
+        stored_path: Path,
+        parsed: ParsedResume,
+        doc_res: DocumentExtractionResult,
+        scanner_name: str,
+        size_bytes: int,
+    ) -> tuple[int, Path | None]:
+        """Merge a parsed resume into the locked, current candidate row and commit."""
+        cand = self.repo.get_by_id(organization_id, candidate_id, for_update=True)
+        if cand is None:
+            raise NotFoundError("Candidate not found.")
+        if cand.is_anonymized:
+            raise ConflictError("Candidate was anonymized while the resume was being processed.")
+        previous_path = Path(cand.resume_storage_path) if cand.resume_storage_path else None
 
         cand.resume_filename = safe_name[:255]
         cand.resume_storage_path = str(stored_path)
@@ -393,7 +471,7 @@ class CandidateService:
             "prompt_injection_flags": parsed.prompt_injection_flags,
             "requires_ocr": parsed.requires_ocr,
             "page_count": doc_res.page_count,
-            "scanner": scan_res.scanner_name,
+            "scanner": scanner_name,
         }
 
         existing_norms = {sk.normalized_name for sk in cand.skills}
@@ -423,9 +501,9 @@ class CandidateService:
             resource_type="candidate",
             resource_id=str(cand.id),
             metadata={
-                "extension": ext,
-                "size_bytes": len(content),
-                "scanner": scan_res.scanner_name,
+                "extension": stored_path.suffix,
+                "size_bytes": size_bytes,
+                "scanner": scanner_name,
                 "requires_ocr": parsed.requires_ocr,
                 "extracted_skills": len(parsed.extracted_skills),
                 "added_skills": added_skills,
@@ -433,20 +511,7 @@ class CandidateService:
             },
         )
         self.db.commit()
-
-        warnings = list(doc_res.warnings)
-        if parsed.prompt_injection_flags:
-            warnings.append("Suspicious instruction-override pattern filtered from uploaded document.")
-
-        return ResumeUploadResponse(
-            candidate_id=cand.id,
-            filename=safe_name,
-            extracted_skills_count=len(parsed.extracted_skills),
-            estimated_years_experience=parsed.estimated_years_experience,
-            detected_education=parsed.detected_education,
-            security_warnings=warnings,
-            status="requires_ocr" if parsed.requires_ocr else "parsed",
-        )
+        return added_skills, previous_path
 
     def anonymize_or_delete(
         self,
@@ -456,11 +521,18 @@ class CandidateService:
         *,
         hard_delete: bool = False,
     ) -> None:
-        cand = self.get(organization_id, candidate_id)
-        if cand.resume_storage_path:
-            p = Path(cand.resume_storage_path)
-            if p.exists():
-                p.unlink(missing_ok=True)
+        # Row lock: a concurrent resume upload must not write PII back after the scrub
+        cand = self.repo.get_by_id(organization_id, candidate_id, for_update=True)
+        if cand is None:
+            raise NotFoundError("Candidate not found.")
+        stored_path = Path(cand.resume_storage_path) if cand.resume_storage_path else None
+        # Cached idempotent responses embed explanations derived from the profile
+        self.db.execute(
+            delete(IdempotencyKey).where(
+                IdempotencyKey.organization_id == organization_id,
+                cast_sql(IdempotencyKey.response_body_json, Text).contains(str(candidate_id)),
+            )
+        )
         if hard_delete:
             self.db.delete(cand)
             action = "candidate.hard_delete"
@@ -508,6 +580,14 @@ class CandidateService:
                     "raw_cosine_similarity": (mr.explanation_json or {}).get("raw_cosine_similarity"),
                     "calibrated_confidence": (mr.explanation_json or {}).get("calibrated_confidence"),
                 }
+            self.db.execute(
+                update(Recommendation)
+                .where(
+                    Recommendation.candidate_id == cand.id,
+                    Recommendation.organization_id == organization_id,
+                )
+                .values(payload_json={"anonymized": True})
+            )
 
             action = "candidate.anonymize"
 
@@ -519,6 +599,9 @@ class CandidateService:
             resource_id=str(candidate_id),
         )
         self.db.commit()
+        # Only after the commit: a failed transaction must not leave a row pointing at a lost file
+        if stored_path is not None:
+            self._remove_stored_file(stored_path)
 
 
 class JobService:

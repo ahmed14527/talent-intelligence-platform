@@ -17,6 +17,8 @@ export interface CurrentUser {
   organization_name: string;
   role: string;
   permissions: string[];
+  is_platform_admin?: boolean;
+  platform_permissions?: string[];
 }
 
 export interface Paginated<T> {
@@ -151,6 +153,8 @@ export interface RankingResponse {
   matching_model_version: string;
   ranking_mode: string;
   latency_ms: number;
+  candidates_scored: number;
+  candidates_eligible: number;
   ranked_candidates: RankedCandidate[];
 }
 

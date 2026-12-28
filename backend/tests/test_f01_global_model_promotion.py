@@ -17,6 +17,7 @@ Verifies all 12 required F-01 security controls across both API and service boun
 
 from __future__ import annotations
 
+import json
 import shutil
 import uuid
 from pathlib import Path
@@ -36,6 +37,7 @@ from backend.app.models import AuditEvent, User
 from backend.app.services.mlops_service import MLOpsService
 from backend.tests.conftest import auth_headers, register_tenant
 from ml.inference.engine import InferenceEngine
+from ml.registry.evidence import REQUIRED_EVIDENCE, build_evidence
 from ml.registry.store import ModelRegistry
 from scripts.bootstrap_platform_admin import set_platform_admin
 
@@ -53,6 +55,15 @@ def isolated_f01_env(tmp_path: Path, trained_registry_dir: Path):
     assert v1_rec is not None
     staging_src = tmp_path / "staging_v2_src"
     shutil.copytree(Path(v1_rec.artifact_dir), staging_src)
+    checksum = v1_rec.artifact_checksum_sha256
+    (staging_src / "evidence").mkdir()
+    for kind in REQUIRED_EVIDENCE:
+        (staging_src / "evidence" / f"{kind}.json").write_text(
+            json.dumps(
+                {"artifact_checksum_sha256": checksum, "dataset_version": "real-eval-2026-01"}
+            ),
+            encoding="utf-8",
+        )
     registry.register_model(
         model_name="matching",
         version="v2",
@@ -76,6 +87,9 @@ def isolated_f01_env(tmp_path: Path, trained_registry_dir: Path):
             "feature_contract_compatible": True,
             "fairness_reviewed": True,
             "documentation_complete": True,
+            "evidence": build_evidence(
+                staging_src, {k: f"evidence/{k}.json" for k in REQUIRED_EVIDENCE}
+            ),
         },
     )
 

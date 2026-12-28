@@ -63,13 +63,17 @@ export function __resetRefreshStateForTests(): void {
 }
 
 export class ApiError extends Error {
+  /** HTTP status, or 0 when the server could not be reached. */
   status: number;
   code: string;
+  /** Explanation written by the API (English), if it sent one. */
+  detail: string | null;
 
-  constructor(status: number, message: string, code = 'api_error') {
+  constructor(status: number, message: string, code = 'api_error', detail: string | null = null) {
     super(message);
     this.status = status;
     this.code = code;
+    this.detail = detail;
   }
 }
 
@@ -107,6 +111,10 @@ async function executeRefreshLocked(
     });
     // If logout happened while refresh was in flight, never resurrect cleared tokens
     if (authSessionEpoch !== startEpoch) {
+      return false;
+    }
+    if (res.status === 429 || res.status >= 500) {
+      // The session may still be valid: an outage must not sign everyone out
       return false;
     }
     if (!res.ok) {
@@ -153,6 +161,21 @@ async function tryRefreshToken(failedAccessToken: string | null): Promise<boolea
   return inflightRefresh;
 }
 
+interface ErrorBody {
+  error?: { message?: string; code?: string };
+  detail?: string | Array<{ loc?: Array<string | number>; msg?: string }>;
+}
+
+function describeErrorBody(body: ErrorBody): string | null {
+  if (Array.isArray(body?.detail)) {
+    // Field errors, e.g. "password: String should have at least 10 characters"
+    return body.detail
+      .map(({ loc, msg }) => [loc?.slice(1).join('.'), msg].filter(Boolean).join(': '))
+      .join('; ');
+  }
+  return body?.error?.message ?? (typeof body?.detail === 'string' ? body.detail : null);
+}
+
 export async function apiRequest<T>(
   path: string,
   options: RequestInit = {},
@@ -167,7 +190,13 @@ export async function apiRequest<T>(
     headers.set('Authorization', `Bearer ${token}`);
   }
 
-  const res = await fetch(`${API_BASE}${path}`, { ...options, headers });
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}${path}`, { ...options, headers });
+  } catch (cause) {
+    if (cause instanceof DOMException && cause.name === 'AbortError') throw cause;
+    throw new ApiError(0, 'Network request failed', 'network_error');
+  }
 
   if (
     res.status === 401 &&
@@ -185,18 +214,18 @@ export async function apiRequest<T>(
   if (!res.ok) {
     let message = `Request failed (${res.status})`;
     let code = 'api_error';
+    let detail: string | null = null;
     try {
       const errBody = await res.json();
       if (errBody?.error?.message) {
-        message = errBody.error.message;
         code = errBody.error.code || code;
-      } else if (errBody?.detail) {
-        message = typeof errBody.detail === 'string' ? errBody.detail : JSON.stringify(errBody.detail);
       }
+      detail = describeErrorBody(errBody);
+      message = detail ?? message;
     } catch {
       // keep default
     }
-    throw new ApiError(res.status, message, code);
+    throw new ApiError(res.status, message, code, detail);
   }
 
   if (res.status === 204) {

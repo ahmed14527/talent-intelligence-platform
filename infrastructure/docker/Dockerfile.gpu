@@ -14,7 +14,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /build
 
 # Include README.md required by pyproject.toml metadata during PEP 517 build
-COPY pyproject.toml README.md requirements-ml.txt ./
+COPY pyproject.toml README.md requirements-ml.txt constraints.txt ./
 COPY ml ./ml
 COPY backend ./backend
 COPY data/taxonomy ./data/taxonomy
@@ -22,7 +22,7 @@ COPY data/taxonomy ./data/taxonomy
 RUN python3.12 -m venv /opt/venv \
     && /opt/venv/bin/pip install --upgrade pip \
     && /opt/venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cu126 \
-    && /opt/venv/bin/pip install .
+    && /opt/venv/bin/pip install -c constraints.txt .
 
 FROM nvidia/cuda:12.6.3-runtime-ubuntu24.04 AS runtime
 

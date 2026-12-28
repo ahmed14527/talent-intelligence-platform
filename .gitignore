@@ -58,3 +58,9 @@ logs/
 Thumbs.db
 .vscode/
 .idea/
+
+# Backups contain personal data
+backups/
+
+# Production secrets (see the runbook)
+.env.production

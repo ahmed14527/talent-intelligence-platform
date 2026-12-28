@@ -5,8 +5,9 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Request, status
 from sqlalchemy.orm import Session
 
-from backend.app.api.deps import AuthContext, get_current_auth
+from backend.app.api.deps import AuthContext, get_client_ip, get_current_auth
 from backend.app.core.config import Settings, get_settings
+from backend.app.core.rate_limit import DistributedRateLimiter, build_account_rate_key
 from backend.app.core.security import ROLE_PERMISSIONS, Role
 from backend.app.database.session import get_db
 from backend.app.schemas.auth import (
@@ -30,7 +31,7 @@ def register(
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> TokenPairResponse:
-    ip = request.client.host if request.client else None
+    ip = get_client_ip(request)
     return AuthService(db, settings).register(payload, ip_address=ip)
 
 
@@ -41,7 +42,15 @@ def login(
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> TokenPairResponse:
-    ip = request.client.host if request.client else None
+    ip = get_client_ip(request)
+    # Per-IP limits alone do not stop a distributed guess against one account
+    limiter: DistributedRateLimiter = request.app.state.rate_limiter
+    limiter.check(
+        build_account_rate_key(payload.email),
+        route_category="auth",
+        max_requests=limiter.login_per_account,
+        window_seconds=limiter.login_window_seconds,
+    )
     return AuthService(db, settings).login(
         payload.email, payload.password, payload.organization_slug, ip_address=ip
     )
@@ -54,7 +63,7 @@ def refresh_tokens(
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> TokenPairResponse:
-    ip = request.client.host if request.client else None
+    ip = get_client_ip(request)
     return AuthService(db, settings).refresh(payload.refresh_token, ip_address=ip)
 
 

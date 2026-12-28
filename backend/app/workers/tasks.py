@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import random
 import uuid
 from typing import Any
 
-from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from celery.exceptions import SoftTimeLimitExceeded
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+from sqlalchemy.orm import Session
 
 from backend.app.core.config import get_settings
 from backend.app.core.logging import get_logger
@@ -16,6 +20,7 @@ from backend.app.repositories.talent import CandidateRepository, JobRepository
 from backend.app.services.intelligence_service import orm_candidate_to_payload, orm_job_to_payload
 from backend.app.workers.celery_app import celery_app
 from ml.inference.engine import InferenceEngine
+from ml.inference.errors import InferenceUnavailableError, ModelVersionNotFoundError
 
 logger = get_logger(__name__)
 
@@ -53,6 +58,36 @@ def _get_worker_engine(registry_dir: str | None = None) -> Any:
     return _worker_engine
 
 
+# Outages worth retrying. Everything else (bad model version, contract mismatch) is permanent.
+_TRANSIENT_ERRORS = (InferenceUnavailableError, TimeoutError, OperationalError, PoolTimeoutError)
+_RETRY_BASE_SECONDS = 5
+_RETRY_MAX_SECONDS = 60
+
+
+def retry_delay_seconds(attempt: int) -> int:
+    """Exponential backoff with full jitter on the upper half (5-10s, 10-20s, 20-40s, ...).
+
+    Capped well below the broker visibility timeout: a countdown message stays unacknowledged
+    while it waits and would otherwise be redelivered early.
+    """
+    ceiling = min(_RETRY_MAX_SECONDS, _RETRY_BASE_SECONDS * 2 ** (attempt + 1))
+    return random.randint(ceiling // 2, ceiling)
+
+
+def _mark_request(db: Session, request_id: uuid.UUID, status: str, message: str | None) -> None:
+    """Best-effort status write; the stale-request reaper covers a database that is still down."""
+    try:
+        db.execute(
+            update(MatchingRequest)
+            .where(MatchingRequest.id == request_id, MatchingRequest.status != "completed")
+            .values(status=status, error_message=message)
+        )
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        logger.exception("Could not record matching request status")
+
+
 @celery_app.task(
     bind=True,
     name="tip.batch_matching",
@@ -69,6 +104,9 @@ def run_batch_matching_task(
     model_version: str | None = None,
 ) -> dict[str, Any]:
     """Execute batch candidate-job matching idempotently under at-least-once Celery delivery.
+
+    Transient failures (inference or database outage) are retried with exponential backoff and
+    jitter; permanent ones fail immediately. Delivery is at-least-once, never exactly-once.
 
     Guarantees:
     - Early exit if `matching_request.status == 'completed'`.
@@ -184,17 +222,51 @@ def run_batch_matching_task(
         db.commit()
         total_count = len(existing_cand_ids) + len(scores)
         return {"status": "completed", "count": total_count, "model_version": model_ver}
+    except _TRANSIENT_ERRORS as exc:
+        db.rollback()
+        attempt = int(self.request.retries)
+        if attempt >= self.max_retries:
+            logger.exception(
+                "Batch matching failed after retries",
+                extra={"extra_data": {"matching_request_id": matching_request_id}},
+            )
+            message = "Matching could not be completed: a dependency stayed unavailable."
+            _mark_request(db, req_uuid, "failed", message)
+            return {"status": "failed", "error": message}
+        logger.warning(
+            "Transient batch matching failure; retrying",
+            extra={
+                "extra_data": {
+                    "matching_request_id": matching_request_id,
+                    "attempt": attempt + 1,
+                    "error": type(exc).__name__,
+                }
+            },
+        )
+        _mark_request(db, req_uuid, "pending", None)
+        raise self.retry(exc=exc, countdown=retry_delay_seconds(attempt)) from exc
+    except SoftTimeLimitExceeded:
+        logger.exception(
+            "Batch matching exceeded its time limit",
+            extra={"extra_data": {"matching_request_id": matching_request_id}},
+        )
+        db.rollback()
+        message = "Matching exceeded the processing time limit. Try a smaller batch."
+        _mark_request(db, req_uuid, "failed", message)
+        return {"status": "failed", "error": message}
     except Exception as exc:
         logger.exception(
             "Async batch matching failed",
             extra={"extra_data": {"matching_request_id": matching_request_id}},
         )
         db.rollback()
-        req_row = db.get(MatchingRequest, req_uuid)
-        if req_row is not None and req_row.status != "completed":
-            req_row.status = "failed"
-            req_row.error_message = str(exc)[:1000]
-            db.commit()
-        return {"status": "failed", "error": str(exc)}
+        # Stored and shown to users: never the raw exception text
+        message = (
+            "The requested model version is not registered."
+            if isinstance(exc, ModelVersionNotFoundError)
+            else "Matching failed because of an internal error."
+        )
+        _mark_request(db, req_uuid, "failed", message)
+        return {"status": "failed", "error": message}
     finally:
         db.close()

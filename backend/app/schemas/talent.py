@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Any
+from typing import Annotated, Any
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
+
+from backend.app.schemas.common import reject_explicit_nulls
+
+Certification = Annotated[str, Field(max_length=300)]
 
 
 class ExperienceIn(BaseModel):
@@ -60,7 +64,7 @@ class CandidateCreate(BaseModel):
     current_role: str | None = Field(default=None, max_length=160)
     years_experience: float = Field(default=0.0, ge=0.0, le=60.0)
     summary: str = Field(default="", max_length=6000)
-    certifications: list[str] = Field(default_factory=list, max_length=30)
+    certifications: list[Certification] = Field(default_factory=list, max_length=30)
     skills: list[CandidateSkillIn] = Field(default_factory=list, max_length=100)
     experiences: list[ExperienceIn] = Field(default_factory=list, max_length=30)
     education: list[EducationIn] = Field(default_factory=list, max_length=10)
@@ -76,9 +80,14 @@ class CandidateUpdate(BaseModel):
     current_role: str | None = Field(default=None, max_length=160)
     years_experience: float | None = Field(default=None, ge=0.0, le=60.0)
     summary: str | None = Field(default=None, max_length=6000)
-    certifications: list[str] | None = Field(default=None, max_length=30)
+    certifications: list[Certification] | None = Field(default=None, max_length=30)
     skills: list[CandidateSkillIn] | None = Field(default=None, max_length=100)
     expected_version: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_nulls(cls, data: Any) -> Any:
+        return reject_explicit_nulls(data, ("full_name", "years_experience", "summary"))
 
 
 class CandidateOut(BaseModel):
@@ -165,6 +174,23 @@ class JobUpdate(BaseModel):
     status: str | None = Field(default=None, pattern="^(draft|open|paused|closed)$")
     requirements: list[JobRequirementIn] | None = Field(default=None, max_length=100)
     expected_version: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_nulls(cls, data: Any) -> Any:
+        return reject_explicit_nulls(
+            data,
+            (
+                "title",
+                "employment_type",
+                "seniority_level",
+                "min_experience_years",
+                "education_requirement",
+                "description",
+                "responsibilities",
+                "status",
+            ),
+        )
 
 
 class JobOut(BaseModel):

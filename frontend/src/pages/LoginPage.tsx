@@ -1,12 +1,19 @@
 import React, { useState } from 'react';
 import { BarChart3 } from 'lucide-react';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
+import { ApiError } from '../api/client';
 import { useAuth } from '../context/AuthContext';
-import { ErrorAlert } from '../components/StateViews';
+import { Field } from '../components/Field';
+import { LanguageToggle } from '../components/LanguageToggle';
+import { ErrorAlert, Notice } from '../components/StateViews';
+import { useI18n } from '../i18n/I18nContext';
 
 export const LoginPage: React.FC = () => {
   const { login, register } = useAuth();
+  const { t, errorText } = useI18n();
   const navigate = useNavigate();
+  const location = useLocation();
+  const inviteToken = (location.state as { inviteToken?: string } | null)?.inviteToken;
   const [mode, setMode] = useState<'login' | 'register'>('login');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -23,120 +30,137 @@ export const LoginPage: React.FC = () => {
       if (mode === 'login') {
         await login(email, password);
       } else {
-        await register({
-          email,
-          password,
-          full_name: fullName,
-          organization_name: orgName,
-        });
+        await register({ email, password, full_name: fullName, organization_name: orgName });
       }
-      navigate('/', { replace: true });
+      if (inviteToken) navigate('/invite', { replace: true, state: { inviteToken } });
+      else navigate('/', { replace: true });
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Authentication failed');
+      setError(
+        mode === 'login' && err instanceof ApiError && err.status === 401
+          ? t('login.badCredentials')
+          : errorText(err)
+      );
     } finally {
       setSubmitting(false);
     }
   };
 
+  const modeButton = (value: 'login' | 'register', label: string) => (
+    <button
+      type="button"
+      aria-pressed={mode === value}
+      onClick={() => {
+        setMode(value);
+        setError(null);
+      }}
+      className={`rounded-md py-1.5 font-medium transition ${
+        mode === value ? 'bg-white shadow-sm dark:bg-slate-900' : 'text-slate-600 dark:text-slate-300'
+      }`}
+    >
+      {label}
+    </button>
+  );
+
   return (
-    <div className="flex min-h-screen items-center justify-center bg-slate-100 p-4 dark:bg-slate-950">
+    <main className="flex min-h-screen items-center justify-center bg-slate-100 p-4 dark:bg-slate-950">
       <div className="card w-full max-w-md space-y-6 p-8">
+        <div className="flex justify-end">
+          <LanguageToggle />
+        </div>
         <div className="text-center">
           <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-xl bg-brand-600 text-white">
-            <BarChart3 className="h-6 w-6" />
+            <BarChart3 aria-hidden className="h-6 w-6" />
           </div>
-          <h1 className="text-xl font-bold">Talent Intelligence Platform</h1>
-          <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-            {mode === 'login'
-              ? 'Sign in to your organization workspace'
-              : 'Create a new multi-tenant organization workspace'}
+          <h1 className="text-xl font-bold">{t('app.name')}</h1>
+          <p className="text-muted mt-1 text-sm">
+            {t(mode === 'login' ? 'login.subtitleLogin' : 'login.subtitleRegister')}
           </p>
         </div>
 
-        <div className="grid grid-cols-2 rounded-lg bg-slate-100 p-1 text-sm dark:bg-slate-800">
-          <button
-            type="button"
-            onClick={() => setMode('login')}
-            className={`rounded-md py-1.5 font-medium transition ${
-              mode === 'login' ? 'bg-white shadow-sm dark:bg-slate-900' : 'text-slate-500'
-            }`}
-          >
-            Sign In
-          </button>
-          <button
-            type="button"
-            onClick={() => setMode('register')}
-            className={`rounded-md py-1.5 font-medium transition ${
-              mode === 'register' ? 'bg-white shadow-sm dark:bg-slate-900' : 'text-slate-500'
-            }`}
-          >
-            Register Org
-          </button>
+        <div
+          role="group"
+          aria-label={t('login.mode')}
+          className="grid grid-cols-2 rounded-lg bg-slate-100 p-1 text-sm dark:bg-slate-800"
+        >
+          {modeButton('login', t('login.signIn'))}
+          {modeButton('register', t('login.registerOrg'))}
         </div>
 
+        {inviteToken && <Notice>{t('login.invitePending')}</Notice>}
         {error && <ErrorAlert message={error} />}
 
-        <form onSubmit={handleSubmit} className="space-y-4">
+        <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
           {mode === 'register' && (
             <>
-              <div>
-                <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">
-                  Full Name
-                </label>
-                <input
-                  className="input-field"
-                  required
-                  value={fullName}
-                  onChange={(e) => setFullName(e.target.value)}
-                  placeholder="Ada Lovelace"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">
-                  Organization Name
-                </label>
-                <input
-                  className="input-field"
-                  required
-                  value={orgName}
-                  onChange={(e) => setOrgName(e.target.value)}
-                  placeholder="Acme AI Recruiting"
-                />
-              </div>
+              <Field label={t('login.fullName')}>
+                {(field) => (
+                  <input
+                    {...field}
+                    className="input-field"
+                    required
+                    minLength={2}
+                    maxLength={200}
+                    autoComplete="name"
+                    value={fullName}
+                    onChange={(e) => setFullName(e.target.value)}
+                    placeholder="Ada Lovelace"
+                  />
+                )}
+              </Field>
+              <Field label={t('login.orgName')}>
+                {(field) => (
+                  <input
+                    {...field}
+                    className="input-field"
+                    required
+                    minLength={2}
+                    maxLength={200}
+                    autoComplete="organization"
+                    value={orgName}
+                    onChange={(e) => setOrgName(e.target.value)}
+                    placeholder="Acme AI Recruiting"
+                  />
+                )}
+              </Field>
             </>
           )}
-          <div>
-            <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">
-              Work Email
-            </label>
-            <input
-              type="email"
-              className="input-field"
-              required
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              placeholder="you@company.com"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">
-              Password {mode === 'register' && '(min 10 characters)'}
-            </label>
-            <input
-              type="password"
-              className="input-field"
-              required
-              minLength={mode === 'register' ? 10 : 1}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="••••••••••••"
-            />
-          </div>
+          <Field label={t('login.email')}>
+            {(field) => (
+              <input
+                {...field}
+                type="email"
+                dir="ltr"
+                className="input-field"
+                required
+                autoComplete="username"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="you@company.com"
+              />
+            )}
+          </Field>
+          <Field label={t('login.password')} hint={mode === 'register' ? t('login.passwordHint') : undefined}>
+            {(field) => (
+              <input
+                {...field}
+                type="password"
+                dir="ltr"
+                className="input-field"
+                required
+                minLength={mode === 'register' ? 10 : 1}
+                maxLength={128}
+                autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="••••••••••••"
+              />
+            )}
+          </Field>
           <button type="submit" disabled={submitting} className="btn-primary w-full">
-            {submitting ? 'Please wait...' : mode === 'login' ? 'Sign In' : 'Create Workspace'}
+            {submitting ? t('login.wait') : t(mode === 'login' ? 'login.signIn' : 'login.create')}
           </button>
         </form>
       </div>
-    </div>
+    </main>
   );
 };

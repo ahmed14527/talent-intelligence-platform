@@ -406,7 +406,7 @@ def train_matching_model(
     best_epoch = 0
     best_state: dict[str, Any] | None = None
     if resume_checkpoint and resume_checkpoint.exists():
-        ckpt = torch.load(resume_checkpoint, map_location=device, weights_only=False)
+        ckpt = torch.load(resume_checkpoint, map_location=device, weights_only=True)
         model.load_state_dict(ckpt["model_state_dict"])
         if "optimizer_state_dict" in ckpt:
             optimizer.load_state_dict(ckpt["optimizer_state_dict"])
@@ -718,7 +718,7 @@ def _compute_model_a_oof_and_eval_scores(
             f"{registry_dir}. Train Model A before training Model B with use_model_a_oof=True."
         )
     ckpt_path = registry.verify_artifact_integrity(match_rec, check_manifest=False)
-    payload = torch.load(ckpt_path, map_location=device, weights_only=False)
+    payload = torch.load(ckpt_path, map_location=device, weights_only=True)
     base_cfg = MatchingModelConfig(**payload["model_config"])
     upstream_model = DualEncoderMatchingModel(base_cfg).to(device)
     upstream_model.load_state_dict(payload["model_state_dict"])

@@ -217,6 +217,8 @@ class MLflowTracker:
             normalized_uri, local_dir = normalize_mlflow_tracking_uri(self.tracking_uri)
             if local_dir is not None:
                 local_dir.mkdir(parents=True, exist_ok=True)
+                # MLflow 3 refuses directory stores unless asked; existing ./mlruns history uses one
+                os.environ.setdefault("MLFLOW_ALLOW_FILE_STORE", "true")
 
             # Avoid stale nested active runs leaking across sequential trainings
             if mlflow.active_run() is not None:

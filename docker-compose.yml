@@ -19,10 +19,12 @@ services:
       start_period: 10s
       retries: 5
 
+  # Redis also holds the Celery queues. "volatile-lru" evicts only keys with a TTL (rate limits,
+  # task results); "allkeys-lru" could silently evict queued work.
   redis:
     image: redis:7-alpine
     restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "volatile-lru"]
     ports:
       - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"
     volumes:
@@ -37,7 +39,7 @@ services:
       retries: 5
 
   ml-inference:
-    image: tip-backend:latest
+    image: tip-backend:${TIP_IMAGE_TAG:-latest}
     restart: unless-stopped
     environment:
       APP_ENV: ${APP_ENV:-development}
@@ -56,8 +58,27 @@ services:
       retries: 3
     command: ["uvicorn", "ml.inference.server:app", "--host", "0.0.0.0", "--port", "8001"]
 
+  # One-shot schema migration. App containers start only after it succeeds.
+  migrate:
+    image: tip-backend:${TIP_IMAGE_TAG:-latest}
+    restart: "no"
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-tip_user}:${POSTGRES_PASSWORD:-tip_password}@postgres:5432/${POSTGRES_DB:-tip_db}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-dev-compose-secret-key-replace-before-production-00000000}
+      INFERENCE_MODE: ${INFERENCE_MODE:-remote}
+      INFERENCE_SERVICE_SECRET: ${INFERENCE_SERVICE_SECRET:-dev-only-inference-service-secret-replace-in-prod-000000}
+    networks:
+      - internal_net
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+    command: ["alembic", "-c", "backend/alembic.ini", "upgrade", "head"]
+
   backend:
-    image: tip-backend:latest
+    image: tip-backend:${TIP_IMAGE_TAG:-latest}
     build:
       context: .
       dockerfile: infrastructure/docker/Dockerfile.backend
@@ -81,6 +102,13 @@ services:
       CLAMAV_ENABLED: ${CLAMAV_ENABLED:-false}
       CLAMAV_HOST: ${CLAMAV_HOST:-clamav}
       CLAMAV_PORT: ${CLAMAV_PORT:-3310}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:${NGINX_HOST_PORT:-8080}}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      SMTP_SECURITY: ${SMTP_SECURITY:-starttls}
       CORS_ORIGINS: http://localhost:5173,http://localhost:8080,http://localhost:${NGINX_HOST_PORT:-8080},http://localhost
     ports:
       - "127.0.0.1:${BACKEND_HOST_PORT:-8000}:8000"
@@ -91,6 +119,8 @@ services:
       - internal_net
       - edge_net
     depends_on:
+      migrate:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       redis:
@@ -103,12 +133,10 @@ services:
       timeout: 5s
       start_period: 30s
       retries: 3
-    command: >
-      sh -c "alembic -c backend/alembic.ini upgrade head &&
-      uvicorn backend.app.main:app --host 0.0.0.0 --port 8000"
+    command: ["uvicorn", "backend.app.main:app", "--host", "0.0.0.0", "--port", "8000"]
 
   celery-worker:
-    image: tip-backend:latest
+    image: tip-backend:${TIP_IMAGE_TAG:-latest}
     restart: unless-stopped
     environment:
       APP_ENV: ${APP_ENV:-development}
@@ -124,9 +152,13 @@ services:
       MODEL_REGISTRY_DIR: /app/models_store
     volumes:
       - ./models_store:/app/models_store:ro
+      # Needed by the orphaned-upload sweep
+      - uploads_data:/app/artifacts/uploads
     networks:
       - internal_net
     depends_on:
+      migrate:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       redis:
@@ -141,11 +173,34 @@ services:
       retries: 3
     command: ["celery", "-A", "backend.app.workers.celery_app:celery_app", "worker", "--loglevel=info", "--concurrency=2"]
 
+  # Schedules maintenance tasks. Run exactly one instance.
+  celery-beat:
+    image: tip-backend:${TIP_IMAGE_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-tip_user}:${POSTGRES_PASSWORD:-tip_password}@postgres:5432/${POSTGRES_DB:-tip_db}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/1
+      CELERY_RESULT_BACKEND: redis://redis:6379/2
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-dev-compose-secret-key-replace-before-production-00000000}
+      INFERENCE_MODE: ${INFERENCE_MODE:-remote}
+      INFERENCE_SERVICE_SECRET: ${INFERENCE_SERVICE_SECRET:-dev-only-inference-service-secret-replace-in-prod-000000}
+    networks:
+      - internal_net
+    depends_on:
+      redis:
+        condition: service_healthy
+    # Liveness is observed end to end through tip_celery_worker_heartbeat_age_seconds
+    healthcheck:
+      disable: true
+    command: ["celery", "-A", "backend.app.workers.celery_app:celery_app", "beat", "--loglevel=info", "--schedule=/tmp/celerybeat-schedule", "--pidfile="]
+
   mlflow:
-    image: tip-backend:latest
+    image: tip-backend:${TIP_IMAGE_TAG:-latest}
     restart: unless-stopped
     ports:
-      - "127.0.0.1:5000:5000"
+      - "127.0.0.1:${MLFLOW_HOST_PORT:-5000}:5000"
     volumes:
       - ./mlruns:/app/mlruns
     networks:
@@ -156,10 +211,13 @@ services:
       timeout: 5s
       start_period: 25s
       retries: 3
-    command: ["mlflow", "server", "--host", "0.0.0.0", "--port", "5000", "--backend-store-uri", "file:///app/mlruns", "--default-artifact-root", "file:///app/mlruns"]
+    environment:
+      MLFLOW_ALLOW_FILE_STORE: "true" # MLflow 3 refuses directory stores unless asked
+    # --allowed-hosts: MLflow 3 answers only listed Host headers (DNS rebinding protection)
+    command: ["mlflow", "server", "--host", "0.0.0.0", "--port", "5000", "--allowed-hosts", "mlflow:5000,localhost:*,127.0.0.1:*", "--backend-store-uri", "file:///app/mlruns", "--default-artifact-root", "file:///app/mlruns"]
 
   frontend:
-    image: tip-frontend:latest
+    image: tip-frontend:${TIP_IMAGE_TAG:-latest}
     build:
       context: .
       dockerfile: infrastructure/docker/Dockerfile.frontend
@@ -167,7 +225,7 @@ services:
     networks:
       - edge_net
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/"]
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/"]
       interval: 30s
       timeout: 3s
       start_period: 10s
@@ -198,7 +256,7 @@ services:
     image: prom/prometheus:v2.55.1
     restart: unless-stopped
     ports:
-      - "127.0.0.1:9090:9090"
+      - "127.0.0.1:${PROMETHEUS_HOST_PORT:-9090}:9090"
     volumes:
       - ./infrastructure/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./infrastructure/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
@@ -215,7 +273,7 @@ services:
     image: grafana/grafana:11.3.0
     restart: unless-stopped
     ports:
-      - "127.0.0.1:3001:3000"
+      - "127.0.0.1:${GRAFANA_HOST_PORT:-3001}:3000"
     environment:
       GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}

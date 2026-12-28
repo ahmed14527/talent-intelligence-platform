@@ -6,7 +6,16 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
+
+
+def reject_explicit_nulls(data: Any, fields: tuple[str, ...]) -> Any:
+    """Reject `null` for PATCH fields backed by NOT NULL columns (omitting them stays valid)."""
+    if isinstance(data, dict):
+        nulls = [f for f in fields if f in data and data[f] is None]
+        if nulls:
+            raise ValueError(f"Fields cannot be null: {', '.join(nulls)}")
+    return data
 
 
 class PaginatedResponse[T](BaseModel):
@@ -36,6 +45,11 @@ class OrganizationUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=2, max_length=200)
     data_retention_days: int | None = Field(default=None, ge=30, le=3650)
     settings_json: dict[str, Any] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_nulls(cls, data: Any) -> Any:
+        return reject_explicit_nulls(data, ("name", "data_retention_days", "settings_json"))
 
 
 class MemberInviteRequest(BaseModel):
@@ -77,6 +91,9 @@ class InvitationCreatedResponse(BaseModel):
     # Returned only in development/test; omitted (None) in staging/production where tokens
     # must be delivered out-of-band to the recipient's verified email inbox.
     invitation_token: str | None = None
+    # False when SMTP is not configured or delivery failed: the invitation exists but the
+    # recipient has not been notified.
+    email_delivered: bool = False
     message: str
 
 

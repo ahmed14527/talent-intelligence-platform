@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 from pathlib import Path
@@ -31,6 +32,7 @@ from ml.datasets.synthetic import SyntheticTalentAdapter
 from ml.inference.engine import InferenceEngine
 from ml.preprocessing.scalers import TrainOnlyFeatureScaler
 from ml.preprocessing.tokenizer import UNK_TOKEN_ID, TalentTokenizer
+from ml.registry.evidence import build_evidence
 from ml.registry.store import ModelRegistry, RegistryError
 from ml.training.export import export_model_bundle
 from ml.training.train import train_matching_model
@@ -211,6 +213,20 @@ def _make_dummy_artifact(src_dir: Path, payload: bytes = b"dummy-weights") -> No
     (src_dir / "model.pt").write_bytes(payload)
 
 
+def _evidence(src_dir: Path, dataset_version: str) -> dict:
+    """Write the three reviewed documents next to the checkpoint and describe them."""
+    checksum = hashlib.sha256((src_dir / "model.pt").read_bytes()).hexdigest()
+    documents = {
+        "evaluation_report": {"artifact_checksum_sha256": checksum},
+        "fairness_report": {"artifact_checksum_sha256": checksum},
+        "dataset_card": {"dataset_version": dataset_version},
+    }
+    (src_dir / "evidence").mkdir(exist_ok=True)
+    for kind, body in documents.items():
+        (src_dir / "evidence" / f"{kind}.json").write_text(json.dumps(body), encoding="utf-8")
+    return build_evidence(src_dir, {k: f"evidence/{k}.json" for k in documents})
+
+
 def _valid_real_governance() -> dict:
     return {
         "real_data_verified": True,
@@ -336,7 +352,7 @@ def test_registry_fail_closed_production_governance_all_cases(tmp_path: Path) ->
         split_strategy="candidate_disjoint",
         split_manifest_sha256="b" * 64,
         leakage_checks_passed=True,
-        governance=_valid_real_governance(),
+        governance={**_valid_real_governance(), "evidence": _evidence(src, "real-2")},
     )
     with pytest.raises(RegistryError, match="approver_id"):
         reg.promote_to_production("matching", "v_valid")

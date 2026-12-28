@@ -1,60 +1,99 @@
-# Production-oriented Docker Compose overlay
+# Production-oriented Docker Compose overlay (single host).
 # Usage: docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
-# Enforces secret injection via environment variables and removes host port publishing
-# for internal services (only Nginx faces external traffic).
+# Every secret must come from the environment; Compose refuses to start without them.
+# Only Nginx faces external traffic. TLS must terminate in front of it (see the runbook).
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+x-hardened: &hardened
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: ["ALL"]
+  logging: *logging
+
+x-app-env: &app-env
+  APP_ENV: production
+  DEBUG: "false"
+  LOG_LEVEL: INFO
+  LOG_FORMAT: json
+  # Use a URL-safe password: it is embedded in this connection string
+  DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-tip_user}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required in production}@postgres:5432/${POSTGRES_DB:-tip_db}
+  JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY is required in production}
+  INFERENCE_MODE: remote
+  INFERENCE_SERVICE_URL: http://ml-inference:8001
+  INFERENCE_SERVICE_SECRET: ${INFERENCE_SERVICE_SECRET:?INFERENCE_SERVICE_SECRET is required in production}
+  CORS_ORIGINS: ${CORS_ORIGINS:?CORS_ORIGINS is required in production}
+
 services:
   postgres:
     ports: !reset []
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required in production}
+    logging: *logging
 
   redis:
     ports: !reset []
+    logging: *logging
 
   mlflow:
+    <<: *hardened
     ports: !reset []
 
-  prometheus:
-    ports: !reset []
-
-  grafana:
-    ports: !reset []
+  migrate:
+    <<: *hardened
+    environment:
+      <<: *app-env
 
   backend:
+    <<: *hardened
     ports: !reset []
     environment:
-      APP_ENV: production
-      DEBUG: "false"
-      LOG_LEVEL: INFO
-      LOG_FORMAT: json
-      OTEL_ENABLED: "true"
-      INFERENCE_MODE: remote
-      INFERENCE_SERVICE_URL: http://ml-inference:8001
-      INFERENCE_SERVICE_SECRET: ${INFERENCE_SERVICE_SECRET:?INFERENCE_SERVICE_SECRET is required in production}
-      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY is required in production}
+      <<: *app-env
       RATE_LIMIT_BACKEND: redis
       CLAMAV_ENABLED: "true"
+      CLAMAV_HOST: clamav
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:?PUBLIC_BASE_URL is required in production}
+      ENABLE_HSTS: ${ENABLE_HSTS:-false}
+      OTEL_ENABLED: ${OTEL_ENABLED:-false}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://localhost:4318}
+      # Merges metrics of all uvicorn workers into every scrape
+      PROMETHEUS_MULTIPROC_DIR: /tmp/prometheus
+    tmpfs:
+      - /tmp/prometheus:mode=1777
+    depends_on:
+      clamav:
+        condition: service_healthy
     deploy:
       resources:
         limits:
           memory: 2G
           cpus: "2.0"
-    command: >
-      sh -c "alembic -c backend/alembic.ini upgrade head &&
-      uvicorn backend.app.main:app --host 0.0.0.0 --port 8000 --workers 4"
+    command: ["uvicorn", "backend.app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "4"]
 
   celery-worker:
+    <<: *hardened
     environment:
-      APP_ENV: production
-      INFERENCE_MODE: remote
-      INFERENCE_SERVICE_URL: http://ml-inference:8001
-      INFERENCE_SERVICE_SECRET: ${INFERENCE_SERVICE_SECRET:?INFERENCE_SERVICE_SECRET is required in production}
-      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY is required in production}
+      <<: *app-env
     deploy:
       resources:
         limits:
           memory: 2G
           cpus: "2.0"
 
+  celery-beat:
+    <<: *hardened
+    environment:
+      <<: *app-env
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
   ml-inference:
+    <<: *hardened
     environment:
       APP_ENV: production
       INFERENCE_SERVICE_SECRET: ${INFERENCE_SERVICE_SECRET:?INFERENCE_SERVICE_SECRET is required in production}
@@ -64,6 +103,65 @@ services:
           memory: 3G
           cpus: "2.0"
 
+  frontend:
+    <<: *hardened
+
+  nginx:
+    logging: *logging
+
+  # Uploads are rejected while ClamAV is down. Signature updates need egress, hence egress_net.
+  clamav:
+    image: clamav/clamav:stable
+    restart: unless-stopped
+    networks:
+      - internal_net
+      - egress_net
+    volumes:
+      - clamav_data:/var/lib/clamav
+    healthcheck:
+      test: ["CMD", "clamdcheck.sh"]
+      interval: 30s
+      timeout: 10s
+      start_period: 180s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 3G
+    logging: *logging
+
+  node-exporter:
+    image: prom/node-exporter:v1.8.2
+    restart: unless-stopped
+    command: ["--path.rootfs=/host"]
+    pid: host
+    volumes:
+      - /:/host:ro
+    networks:
+      - internal_net
+    logging: *logging
+
+  prometheus:
+    ports: !reset []
+    volumes:
+      - ./infrastructure/prometheus/scrape.prod:/etc/prometheus/scrape.d:ro
+    logging: *logging
+
+  # Reachable only from the host's loopback interface (use an SSH tunnel)
+  grafana:
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?GRAFANA_ADMIN_PASSWORD is required in production}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    networks:
+      - internal_net
+      - egress_net
+    logging: *logging
+
 networks:
   internal_net:
     internal: true
+  egress_net:
+    driver: bridge
+
+volumes:
+  clamav_data:

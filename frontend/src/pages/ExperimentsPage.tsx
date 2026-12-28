@@ -3,73 +3,69 @@ import { useQuery } from '@tanstack/react-query';
 import { CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { apiRequest } from '../api/client';
 import type { RegisteredModel } from '../types/api';
-import { EmptyState, ErrorAlert, LoadingSkeleton } from '../components/StateViews';
+import { OriginBadge } from '../components/OriginBadge';
+import { EmptyState, ErrorAlert, LoadingSkeleton, PageHeader } from '../components/StateViews';
+import { useI18n } from '../i18n/I18nContext';
+
+const VALIDATION_METRICS = [
+  ['val_roc_auc', 'Val ROC-AUC'],
+  ['val_ndcg_at_5', 'Val NDCG@5'],
+  ['val_micro_f1', 'Val Micro-F1'],
+  ['val_mean_ap', 'Val mAP'],
+] as const;
 
 export const ExperimentsPage: React.FC = () => {
-  const { data, isLoading, error } = useQuery({
+  const { t, errorText } = useI18n();
+  const { data, isLoading, error, refetch } = useQuery({
     queryKey: ['ml-experiments'],
     queryFn: () => apiRequest<{ items: RegisteredModel[]; total: number }>('/ml/experiments'),
   });
 
   if (isLoading) return <LoadingSkeleton rows={5} />;
-  if (error) return <ErrorAlert message={(error as Error).message} />;
+  if (error) return <ErrorAlert message={errorText(error)} onRetry={() => void refetch()} />;
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold">Training Experiments (MLflow Tracked)</h1>
-        <p className="text-sm text-slate-500">
-          Epoch-by-epoch training losses, validation curves, and reproducible manifests.
-        </p>
-      </div>
+      <PageHeader title={t('experiments.title')} subtitle={t('experiments.subtitle')} />
 
       {!data || data.items.length === 0 ? (
-        <EmptyState title="No experiments recorded" description="Run the PyTorch training pipeline to log experiments." />
+        <EmptyState title={t('experiments.emptyTitle')} description={t('experiments.emptyBody')} />
       ) : (
-        <div className="space-y-6">
-          {data.items.map((exp) => (
-            <div key={`${exp.model_name}-${exp.version}`} className="card space-y-4">
+        data.items.map((exp) => {
+          const model = `${exp.model_name}:${exp.version}`;
+          const history = exp.training_history ?? [];
+          return (
+            <section key={model} className="card space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h2 className="text-base font-bold">
-                    {exp.model_name}:{exp.version}
+                  <h2 className="text-base font-bold" dir="ltr">
+                    {model}
                   </h2>
-                  <p className="text-xs text-slate-500">
-                    MLflow Run: {exp.mlflow_run_id || 'local'} · Origin: {exp.data_origin} · Seed: {exp.seed}
+                  <p className="text-muted text-xs">
+                    {t('experiments.meta', { run: exp.mlflow_run_id || '—', seed: exp.seed })}
                   </p>
                 </div>
-                <span className="badge bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-200">
-                  {exp.data_origin}
-                </span>
+                <OriginBadge origin={exp.data_origin} />
               </div>
-              {exp.training_history && exp.training_history.length > 0 && (
-                <div className="h-56 w-full">
+              {history.length > 0 && (
+                <div className="h-56 w-full" dir="ltr" role="img" aria-label={t('experiments.chart', { model })}>
                   <ResponsiveContainer width="100%" height="100%">
-                    <LineChart data={exp.training_history}>
+                    <LineChart data={history} accessibilityLayer={false}>
                       <CartesianGrid strokeDasharray="3 3" opacity={0.2} />
                       <XAxis dataKey="epoch" />
                       <YAxis />
                       <Tooltip />
                       <Line type="monotone" dataKey="train_loss" name="Train Loss" stroke="#4f46e5" strokeWidth={2} />
-                      {exp.training_history[0].val_roc_auc !== undefined && (
-                        <Line type="monotone" dataKey="val_roc_auc" name="Val ROC-AUC" stroke="#10b981" strokeWidth={2} />
-                      )}
-                      {exp.training_history[0].val_ndcg_at_5 !== undefined && (
-                        <Line type="monotone" dataKey="val_ndcg_at_5" name="Val NDCG@5" stroke="#10b981" strokeWidth={2} />
-                      )}
-                      {exp.training_history[0].val_micro_f1 !== undefined && (
-                        <Line type="monotone" dataKey="val_micro_f1" name="Val Micro-F1" stroke="#10b981" strokeWidth={2} />
-                      )}
-                      {exp.training_history[0].val_mean_ap !== undefined && (
-                        <Line type="monotone" dataKey="val_mean_ap" name="Val mAP" stroke="#10b981" strokeWidth={2} />
-                      )}
+                      {VALIDATION_METRICS.filter(([key]) => history[0][key] !== undefined).map(([key, name]) => (
+                        <Line key={key} type="monotone" dataKey={key} name={name} stroke="#10b981" strokeWidth={2} />
+                      ))}
                     </LineChart>
                   </ResponsiveContainer>
                 </div>
               )}
-            </div>
-          ))}
-        </div>
+            </section>
+          );
+        })
       )}
     </div>
   );

@@ -14,7 +14,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -29,6 +29,7 @@ from backend.app.core.exceptions import (
     ValidationAppError,
 )
 from backend.app.core.logging import request_id_ctx
+from backend.app.core.mailer import send_invitation_email
 from backend.app.core.security import (
     INVITABLE_ROLES,
     Permission,
@@ -65,15 +66,25 @@ class OrganizationService:
         self.org_repo = OrganizationRepository(db)
         self.audit = AuditRepository(db)
 
-    def _verify_live_actor_membership(self, auth: AuthContext) -> Membership:
-        """Re-verify the actor's active membership & role from the database."""
-        mem = self.db.scalar(
-            select(Membership).where(
+    def _verify_live_actor_membership(self, auth: AuthContext, *, lock: bool = False) -> Membership:
+        """Re-verify the actor's active membership & role from the database.
+
+        `populate_existing` is required: the authentication dependency already loaded this row in
+        the same session, so a plain SELECT would return the stale identity-map copy. With
+        `lock=True` the actor cannot be demoted or removed until the mutation commits.
+        """
+        stmt = (
+            select(Membership)
+            .where(
                 Membership.user_id == auth.user_id,
                 Membership.organization_id == auth.organization_id,
                 Membership.is_active.is_(True),
             )
+            .execution_options(populate_existing=True)
         )
+        if lock:
+            stmt = stmt.with_for_update(key_share=True)
+        mem = self.db.scalar(stmt)
         if mem is None:
             raise AuthenticationError("Active organization membership not found.")
         return mem
@@ -213,6 +224,14 @@ class OrganizationService:
         self.db.commit()
         self.db.refresh(invitation)
 
+        delivered = send_invitation_email(
+            self.settings,
+            recipient=normalized_email,
+            organization_name=auth.organization_name,
+            role=validated_role.value,
+            raw_token=raw_token,
+            expires_at=expires_at,
+        )
         exposed_token = raw_token if self.settings.app_env in ("development", "test") else None
         return InvitationCreatedResponse(
             id=invitation.id,
@@ -222,6 +241,7 @@ class OrganizationService:
             status=invitation.status,
             expires_at=invitation.expires_at,
             invitation_token=exposed_token,
+            email_delivered=delivered,
             message="Invitation created. Membership is granted only after explicit recipient acceptance.",
         )
 
@@ -271,9 +291,21 @@ class OrganizationService:
         if inv.status != "pending":
             raise ConflictError(f"Cannot revoke invitation in status '{inv.status}'.")
 
-        now = datetime.now(UTC)
-        inv.status = "revoked"
-        inv.revoked_at = now
+        # Conditional transition: a concurrent acceptance must not be overwritten as "revoked"
+        revoked = cast(
+            CursorResult[Any],
+            self.db.execute(
+                update(OrganizationInvitation)
+                .where(
+                    OrganizationInvitation.id == inv.id,
+                    OrganizationInvitation.status == "pending",
+                )
+                .values(status="revoked", revoked_at=datetime.now(UTC))
+            ),
+        )
+        if (revoked.rowcount or 0) != 1:
+            self.db.rollback()
+            raise ConflictError("Invitation was accepted or changed concurrently.")
         self.audit.record(
             organization_id=auth.organization_id,
             actor_user_id=auth.user_id,
@@ -302,7 +334,14 @@ class OrganizationService:
         if expires_at.tzinfo is None:
             expires_at = expires_at.replace(tzinfo=UTC)
         if expires_at <= now:
-            inv.status = "expired"
+            self.db.execute(
+                update(OrganizationInvitation)
+                .where(
+                    OrganizationInvitation.id == inv.id,
+                    OrganizationInvitation.status == "pending",
+                )
+                .values(status="expired")
+            )
             self.db.commit()
             raise ValidationAppError("Invitation token has expired.")
 
@@ -498,7 +537,7 @@ class OrganizationService:
         payload: MemberRoleUpdateRequest,
     ) -> MemberOut:
         """Update an existing organization member's role under strict hierarchy enforcement."""
-        actor_mem = self._verify_live_actor_membership(auth)
+        actor_mem = self._verify_live_actor_membership(auth, lock=True)
         if not has_permission(actor_mem.role, Permission.MEMBERS_MANAGE):
             raise AuthorizationError("Insufficient permissions to update member roles.")
 
@@ -509,6 +548,7 @@ class OrganizationService:
                 Membership.id == membership_id,
                 Membership.organization_id == auth.organization_id,
             )
+            .execution_options(populate_existing=True)
         ).first()
         if target_row is None:
             raise NotFoundError("Organization membership not found.")
@@ -567,7 +607,23 @@ class OrganizationService:
             raise
 
         previous_role = target_mem.role
-        target_mem.role = validated_new_role.value
+        # Conditional on the role that was authorized above: if ownership was transferred to this
+        # member meanwhile, an unconditional write would demote the new (and only) owner.
+        updated = cast(
+            CursorResult[Any],
+            self.db.execute(
+                update(Membership)
+                .where(
+                    Membership.id == target_mem.id,
+                    Membership.organization_id == auth.organization_id,
+                    Membership.role == previous_role,
+                )
+                .values(role=validated_new_role.value)
+            ),
+        )
+        if (updated.rowcount or 0) != 1:
+            self.db.rollback()
+            raise ConflictError("Member was modified concurrently. Please reload and retry.")
         self.audit.record(
             organization_id=auth.organization_id,
             actor_user_id=auth.user_id,
@@ -577,7 +633,7 @@ class OrganizationService:
             metadata={
                 "target_user_id": str(target_user.id),
                 "previous_role": previous_role,
-                "new_role": target_mem.role,
+                "new_role": validated_new_role.value,
                 "request_id": request_id_ctx.get(),
             },
         )
@@ -596,15 +652,17 @@ class OrganizationService:
 
     def remove_member(self, auth: AuthContext, membership_id: uuid.UUID) -> None:
         """Remove a member strictly from `auth.organization_id` without affecting other orgs."""
-        actor_mem = self._verify_live_actor_membership(auth)
+        actor_mem = self._verify_live_actor_membership(auth, lock=True)
         if not has_permission(actor_mem.role, Permission.MEMBERS_MANAGE):
             raise AuthorizationError("Insufficient permissions to remove organization members.")
 
         target_mem = self.db.scalar(
-            select(Membership).where(
+            select(Membership)
+            .where(
                 Membership.id == membership_id,
                 Membership.organization_id == auth.organization_id,
             )
+            .execution_options(populate_existing=True)
         )
         if target_mem is None:
             raise NotFoundError("Organization membership not found.")
@@ -624,7 +682,23 @@ class OrganizationService:
 
         target_user_id = target_mem.user_id
         target_role = target_mem.role
-        self.db.delete(target_mem)
+        # Revoke first (takes the user's session lock) so an in-flight refresh cannot outlive removal
+        AuthService(self.db, self.settings).revoke_organization_sessions(
+            target_user_id, auth.organization_id
+        )
+        removed = cast(
+            CursorResult[Any],
+            self.db.execute(
+                delete(Membership).where(
+                    Membership.id == membership_id,
+                    Membership.organization_id == auth.organization_id,
+                    Membership.role == target_role,
+                )
+            ),
+        )
+        if (removed.rowcount or 0) != 1:
+            self.db.rollback()
+            raise ConflictError("Member was modified concurrently. Please reload and retry.")
         self.audit.record(
             organization_id=auth.organization_id,
             actor_user_id=auth.user_id,
@@ -650,7 +724,7 @@ class OrganizationService:
         - Atomic conditional UPDATE prevents concurrent double-transfer inconsistencies
           and ensures the organization never becomes ownerless.
         """
-        actor_mem = self._verify_live_actor_membership(auth)
+        actor_mem = self._verify_live_actor_membership(auth, lock=True)
         if actor_mem.role != Role.OWNER.value:
             self.audit.record(
                 organization_id=auth.organization_id,

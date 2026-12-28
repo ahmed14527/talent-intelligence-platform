@@ -11,15 +11,21 @@ Enforces:
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import shutil
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from ml.datasets.base import TRUSTED_REAL_DATA_ORIGINS
+from ml.registry.evidence import find_evidence_problems
+from ml.registry.locking import exclusive_file_lock
 
 VALID_STAGES: tuple[str, ...] = (
     "experimental",
@@ -77,6 +83,18 @@ def compute_file_sha256(path: Path) -> str:
     return hasher.hexdigest()
 
 
+def _serialized[**P, T](method: Callable[P, T]) -> Callable[P, T]:
+    """Run a registry mutation while holding the exclusive index lock."""
+
+    @functools.wraps(method)
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> T:
+        registry = cast("ModelRegistry", args[0])
+        with registry._mutating():
+            return method(*args, **kwargs)
+
+    return wrapper
+
+
 class ModelRegistry:
     """File-backed versioned model registry with checksum integrity and fail-closed governance."""
 
@@ -84,8 +102,28 @@ class ModelRegistry:
         self.root_dir = Path(root_dir)
         self.root_dir.mkdir(parents=True, exist_ok=True)
         self.index_path = self.root_dir / "registry_index.json"
+        self._mutex = threading.RLock()
+        self._lock_depth = 0
         if not self.index_path.exists():
             self._write_index({"models": {}})
+
+    @contextmanager
+    def _mutating(self) -> Iterator[None]:
+        """Serialize index updates across threads and processes (re-entrant per thread).
+
+        Two concurrent registrations would otherwise both read the old index and the second
+        write would silently drop the first one's version or promotion.
+        """
+        with self._mutex:
+            if self._lock_depth > 0:
+                yield
+                return
+            with exclusive_file_lock(self.root_dir / ".registry.lock"):
+                self._lock_depth += 1
+                try:
+                    yield
+                finally:
+                    self._lock_depth -= 1
 
     def _read_index(self) -> dict[str, Any]:
         data: dict[str, Any] = json.loads(self.index_path.read_text(encoding="utf-8"))
@@ -189,6 +227,16 @@ class ModelRegistry:
             reasons.append("governance.fairness_reviewed != true")
         if gov.get("documentation_complete") is not True:
             reasons.append("governance.documentation_complete != true")
+        reasons.extend(
+            find_evidence_problems(
+                self.resolve_artifact_dir(record)
+                if check_manifest_sync
+                else Path(record.artifact_dir),
+                gov,
+                checkpoint_sha256=record.artifact_checksum_sha256,
+                dataset_version=record.dataset_version,
+            )
+        )
         if not (approver_id or gov.get("approver_id")):
             reasons.append("explicit platform-level approver_id is required for production promotion")
 
@@ -209,6 +257,7 @@ class ModelRegistry:
                 + "; ".join(reasons)
             )
 
+    @_serialized
     def register_model(
         self,
         *,
@@ -317,6 +366,7 @@ class ModelRegistry:
         self._write_index(index)
         return candidate_record
 
+    @_serialized
     def transition_stage(
         self,
         model_name: str,
@@ -359,6 +409,7 @@ class ModelRegistry:
         self._write_index(index)
         return record
 
+    @_serialized
     def promote_to_production(
         self,
         model_name: str,
@@ -425,6 +476,7 @@ class ModelRegistry:
         self._write_index(index)
         return record
 
+    @_serialized
     def reconcile_governance(
         self,
         *,

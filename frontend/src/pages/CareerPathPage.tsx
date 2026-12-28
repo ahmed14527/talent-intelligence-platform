@@ -1,19 +1,16 @@
 import React, { useState } from 'react';
-import { useMutation, useQuery } from '@tanstack/react-query';
+import { useMutation } from '@tanstack/react-query';
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
-import { Compass, Info } from 'lucide-react';
+import { Compass } from 'lucide-react';
 import { apiRequest } from '../api/client';
-import type { Candidate, CareerPathResponse, Paginated } from '../types/api';
-import { ErrorAlert } from '../components/StateViews';
+import type { CareerPathResponse } from '../types/api';
+import { CandidatePicker } from '../components/EntityPicker';
+import { ErrorAlert, Notice, PageHeader } from '../components/StateViews';
+import { useI18n } from '../i18n/I18nContext';
 
 export const CareerPathPage: React.FC = () => {
+  const { t, number, percent, errorText } = useI18n();
   const [candidateId, setCandidateId] = useState('');
-  const [result, setResult] = useState<CareerPathResponse | null>(null);
-
-  const candsQ = useQuery({
-    queryKey: ['candidates-cp'],
-    queryFn: () => apiRequest<Paginated<Candidate>>('/candidates?limit=100'),
-  });
 
   const recMutation = useMutation({
     mutationFn: () =>
@@ -21,83 +18,89 @@ export const CareerPathPage: React.FC = () => {
         method: 'POST',
         body: JSON.stringify({ candidate_id: candidateId, top_k: 5 }),
       }),
-    onSuccess: (res) => setResult(res),
   });
-
+  const result = recMutation.data;
   const chartData =
     result?.recommendations.map((r) => ({
       role: r.role_title.slice(0, 22),
       score: Number((r.recommendation_score * 100).toFixed(1)),
       alignment: Number((r.current_skill_alignment * 100).toFixed(1)),
-    })) || [];
+    })) ?? [];
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold">Career Path Recommendations (Model D)</h1>
-        <p className="text-sm text-slate-500">
-          Multi-label PyTorch recommender surfacing next/lateral role categories and required skill transitions.
-        </p>
-      </div>
+      <PageHeader title={t('career.title')} subtitle={t('career.subtitle')} />
+      <Notice>
+        <p>{t('career.disclaimer')}</p>
+        <p>{t('disclosure.decisionSupport')}</p>
+      </Notice>
 
-      <div className="card flex flex-wrap gap-3">
-        <select className="input-field max-w-md flex-1" value={candidateId} onChange={(e) => setCandidateId(e.target.value)}>
-          <option value="">Select Candidate...</option>
-          {candsQ.data?.items.map((c) => (
-            <option key={c.id} value={c.id}>
-              {c.full_name} ({c.current_role || 'Candidate'})
-            </option>
-          ))}
-        </select>
-        <button className="btn-primary" disabled={!candidateId || recMutation.isPending} onClick={() => recMutation.mutate()}>
-          <Compass className="h-4 w-4" />
-          {recMutation.isPending ? 'Computing...' : 'Recommend Career Paths'}
+      <div className="card space-y-4">
+        <div className="max-w-md">
+          <CandidatePicker
+            value={candidateId}
+            onChange={(id) => {
+              setCandidateId(id);
+              recMutation.reset();
+            }}
+          />
+        </div>
+        <button
+          type="button"
+          className="btn-primary"
+          disabled={!candidateId || recMutation.isPending}
+          onClick={() => recMutation.mutate()}
+        >
+          <Compass aria-hidden className="h-4 w-4" />
+          {t(recMutation.isPending ? 'career.running' : 'career.run')}
         </button>
       </div>
 
-      {recMutation.error && <ErrorAlert message={(recMutation.error as Error).message} />}
+      {recMutation.error && <ErrorAlert message={errorText(recMutation.error)} />}
 
       {result && (
         <div className="space-y-4">
-          <div className="flex items-start gap-2 rounded-xl border border-indigo-200 bg-indigo-50 p-3 text-xs text-indigo-900 dark:border-indigo-900 dark:bg-indigo-950/40 dark:text-indigo-200">
-            <Info className="mt-0.5 h-4 w-4 shrink-0" />
-            <span>{result.disclaimer}</span>
-          </div>
-
-          <div className="card h-64">
+          {/* The cards below carry the same values as text */}
+          <div className="card h-64" dir="ltr" aria-hidden>
             <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={chartData}>
+              <BarChart data={chartData} accessibilityLayer={false}>
                 <CartesianGrid strokeDasharray="3 3" opacity={0.2} />
                 <XAxis dataKey="role" tick={{ fontSize: 11 }} />
                 <YAxis domain={[0, 100]} />
                 <Tooltip />
-                <Bar dataKey="score" name="Recommendation Score (%)" fill="#6366f1" radius={[4, 4, 0, 0]} />
-                <Bar dataKey="alignment" name="Current Core Skill Alignment (%)" fill="#10b981" radius={[4, 4, 0, 0]} />
+                <Bar dataKey="score" name={t('career.score')} fill="#6366f1" radius={[4, 4, 0, 0]} />
+                <Bar dataKey="alignment" name={t('career.alignment')} fill="#10b981" radius={[4, 4, 0, 0]} />
               </BarChart>
             </ResponsiveContainer>
           </div>
 
-          <div className="grid gap-4 md:grid-cols-2">
+          <ul className="grid gap-4 md:grid-cols-2" aria-label={t('career.title')}>
             {result.recommendations.map((r) => (
-              <div key={r.role_category} className="card space-y-2">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <h3 className="font-semibold">{r.role_title}</h3>
-                    <span className="text-xs text-slate-400">{r.onet_code}</span>
-                  </div>
-                  <span className="badge bg-brand-50 text-brand-700 dark:bg-brand-600/20 dark:text-brand-200">
-                    Score {(r.recommendation_score * 100).toFixed(1)}
-                  </span>
+              <li key={r.role_category} className="card space-y-2">
+                <div>
+                  <h2 className="font-semibold">
+                    <bdi>{r.role_title}</bdi>
+                  </h2>
+                  <span className="text-muted text-xs">{r.onet_code}</span>
                 </div>
-                <p className="text-xs text-slate-500">
-                  Required skill transitions:{' '}
+                <dl className="flex gap-6 text-xs">
+                  <div>
+                    <dt className="text-muted">{t('career.score')}</dt>
+                    <dd className="text-base font-bold">{number(r.recommendation_score * 100, 1)}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-muted">{t('career.alignment')}</dt>
+                    <dd className="text-base font-bold">{percent(r.current_skill_alignment)}</dd>
+                  </div>
+                </dl>
+                <p className="text-muted text-xs">
                   {r.required_skill_transitions.length > 0
-                    ? r.required_skill_transitions.join(', ')
-                    : 'All core skills currently satisfied'}
+                    ? t('career.transitions', { skills: r.required_skill_transitions.join(', ') })
+                    : t('career.allSatisfied')}
                 </p>
-              </div>
+              </li>
             ))}
-          </div>
+          </ul>
         </div>
       )}
     </div>

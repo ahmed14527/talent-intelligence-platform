@@ -293,6 +293,7 @@ def test_f02_cross_tenant_cooption_enumeration_and_invitation_lifecycle(client: 
         prod_settings = Settings(
             app_env="production",
             debug=False,
+            database_url="sqlite:///:memory:",  # independent of any developer .env
             jwt_secret_key="prod-unique-random-secret-key-at-least-32-chars-99999",
         )
         prod_ctx = AuthContext(

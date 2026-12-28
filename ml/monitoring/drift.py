@@ -16,6 +16,9 @@ from typing import Any
 import numpy as np
 from scipy.stats import ks_2samp, wasserstein_distance
 
+# PSI over 10 bins is dominated by sampling noise below a few dozen observations
+MIN_DRIFT_SAMPLES = 30
+
 
 @dataclass
 class FeatureDriftResult:

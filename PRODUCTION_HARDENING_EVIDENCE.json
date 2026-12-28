@@ -1,0 +1,393 @@
+{
+  "generated": "2026-12-28",
+  "verdict": "STRONG ENGINEERING BASELINE — PRODUCTION HARDENING IN PROGRESS",
+  "git": {
+    "branch": "main",
+    "baseline_commit": "f765219",
+    "baseline_worktree": "clean",
+    "committed": false,
+    "pushed": false
+  },
+  "environment": {
+    "os": "Windows 11 with Docker Desktop (Linux containers)",
+    "cpus": 12,
+    "docker_memory_gb": 16.6,
+    "python": "3.12.10",
+    "torch": "2.16 CPU",
+    "postgres": "16",
+    "redis": "7",
+    "gpu": "NVIDIA GeForce GTX 1650 4 GB"
+  },
+  "checks": [
+    {
+      "command": "pytest backend/tests ml/tests (3 parallel shards)",
+      "exit_code": 0,
+      "result": {
+        "passed": 129,
+        "skipped": [
+          "test_gpu_compatibility (no CUDA in CPU build)"
+        ],
+        "skipped_here_and_run_separately": 9
+      }
+    },
+    {
+      "command": "pytest backend/tests/test_integration_postgres_redis.py",
+      "exit_code": 0,
+      "result": {
+        "passed": 9
+      },
+      "note": "Ran before the MLflow 3 upgrade, which these tests do not use"
+    },
+    {
+      "command": "ruff check .",
+      "exit_code": 0,
+      "result": "pass"
+    },
+    {
+      "command": "mypy backend/app ml",
+      "exit_code": 0,
+      "result": "95 files, no issues"
+    },
+    {
+      "command": "pip check",
+      "exit_code": 0,
+      "result": "no broken requirements"
+    },
+    {
+      "command": "npx tsc --noEmit",
+      "exit_code": 0,
+      "result": "pass"
+    },
+    {
+      "command": "npx eslint .",
+      "exit_code": 0,
+      "result": "pass"
+    },
+    {
+      "command": "npx vitest run",
+      "exit_code": 0,
+      "result": {
+        "passed": 25
+      }
+    },
+    {
+      "command": "vite build (local and in the image)",
+      "exit_code": 0,
+      "result": "pass"
+    },
+    {
+      "command": "playwright test (development-configuration stack)",
+      "exit_code": 0,
+      "result": {
+        "passed": 5
+      }
+    },
+    {
+      "command": "playwright test -g 'recruiting|Multi|mobile' (production overlay)",
+      "exit_code": 0,
+      "result": {
+        "passed": 3
+      },
+      "note": "Invitation test needs the token in the API response, which production withholds. The accessibility test was not repeated"
+    },
+    {
+      "command": "verify_docker_compose_e2e.py (development and production overlay)",
+      "exit_code": 0,
+      "result": "pass"
+    },
+    {
+      "command": "verify_worker_recovery.py",
+      "exit_code": 0,
+      "result": {
+        "inference_outage_recovery_s": 8.2,
+        "sigkill_redelivery_s": 44.0,
+        "visibility_timeout_s": 40
+      },
+      "note": "Timeouts shortened for the drill; the default visibility timeout is 180 s"
+    },
+    {
+      "command": "backup.sh + verify_restore.sh",
+      "exit_code": 0,
+      "result": "pass"
+    },
+    {
+      "command": "restore.sh into a new database",
+      "exit_code": 0,
+      "result": {
+        "candidates": 84,
+        "matching_results": 473,
+        "users": 34,
+        "content_hash_matches": true
+      }
+    },
+    {
+      "command": "restore.sh onto an existing database",
+      "exit_code": 1,
+      "result": "refused, as intended"
+    },
+    {
+      "command": "verify_restore.sh with a corrupted dump",
+      "exit_code": 1,
+      "result": "rejected, as intended"
+    },
+    {
+      "command": "docker build backend, frontend",
+      "exit_code": 0,
+      "result": "pass"
+    },
+    {
+      "command": "docker compose config (base, prod, gpu)",
+      "exit_code": 0,
+      "result": "valid"
+    },
+    {
+      "command": "CPU/CUDA ranking comparison of current code on an existing GPU image",
+      "exit_code": 0,
+      "result": {
+        "same_order": true,
+        "max_score_difference": 0.0001,
+        "candidates": 12
+      }
+    },
+    {
+      "command": "npm audit",
+      "exit_code": 0,
+      "result": "0 vulnerabilities"
+    },
+    {
+      "command": "pip-audit -r constraints.txt",
+      "exit_code": 1,
+      "result": "1 finding: pillow 13.0.0 CVE-2026-137940, no fixed release"
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0,
+      "result": "clean"
+    }
+  ],
+  "failures_found_while_testing": [
+    "Retry after an API outage at startup sent users to sign-in: fixed",
+    "Focus lost after closing a dialog: fixed",
+    "Model page overflowed at 320 px: fixed",
+    "Backup scripts failed on Windows drive paths: fixed",
+    "The E2E script read a field the API never had: fixed",
+    "node-exporter could not start on Docker Desktop: fixed",
+    "MLflow 3 rejected the directory store: opted in explicitly"
+  ],
+  "security_findings": {
+    "live": {
+      "eicar_upload": 422,
+      "upload_while_clamav_down": 503,
+      "docs_in_production": 404,
+      "openapi_in_production": 404
+    },
+    "open": [
+      "No password change or reset, no MFA",
+      "Access tokens valid until expiry after logout",
+      "Tokens in local storage",
+      "Login limit can block an account temporarily",
+      "Registration reveals existing emails",
+      "pillow CVE-2026-137940"
+    ]
+  },
+  "performance": {
+    "tool": "Locust, 8 users, 40 s, workstation, 1 API process, CPU inference",
+    "capacity_claim": "none",
+    "original_mix": {
+      "requests": 545,
+      "errors": 0,
+      "rps": 13.79,
+      "p50_ms": 45,
+      "p95_ms": 100,
+      "p99_ms": 180
+    },
+    "earlier_recorded_original_mix": {
+      "requests": 575,
+      "errors": 0,
+      "rps": 14.77,
+      "p50_ms": 45,
+      "p95_ms": 93,
+      "p99_ms": 180,
+      "note": "2 API replicas"
+    },
+    "with_batches": {
+      "requests": 365,
+      "errors": 0,
+      "rps": 9.21,
+      "p50_ms": 41,
+      "p95_ms": 580,
+      "p99_ms": 620,
+      "batch_submit_to_completed": {
+        "count": 38,
+        "p50_ms": 580,
+        "p95_ms": 630,
+        "p99_ms": 665
+      }
+    },
+    "duplicate_matching_results": 0
+  },
+  "infrastructure": {
+    "prometheus_targets_up": [
+      "backend",
+      "ml-inference",
+      "host"
+    ],
+    "alert_rules_loaded": 17,
+    "alert_observed": "ClamAVUnreachable pending during outage",
+    "alert_receivers": 0
+  },
+  "models": {
+    "count": 9,
+    "stage": "experimental",
+    "data_origin": "synthetic",
+    "promoted": 0,
+    "trained": 0
+  },
+  "not_verified": [
+    "CI on GitHub",
+    "GPU image rebuild",
+    "TLS/HSTS",
+    "Real SMTP delivery",
+    "Alert delivery",
+    "Hosted deployment",
+    "Sustained load",
+    "Screen readers",
+    "Native review of Arabic"
+  ],
+  "blockers": [
+    "Real consented data and validation for every model",
+    "Domain, TLS certificate and host",
+    "SMTP provider",
+    "Off-site backup storage",
+    "Alert receiver and on-call owner",
+    "Retention policy decision"
+  ],
+  "changed_files": [
+    ".dockerignore",
+    ".env.example",
+    ".github/workflows/ci.yml",
+    ".gitignore",
+    "README.md",
+    "backend/alembic/env.py",
+    "backend/app/api/deps.py",
+    "backend/app/api/v1/auth.py",
+    "backend/app/api/v1/candidates.py",
+    "backend/app/api/v1/matching.py",
+    "backend/app/api/v1/organizations.py",
+    "backend/app/core/config.py",
+    "backend/app/core/rate_limit.py",
+    "backend/app/core/security.py",
+    "backend/app/core/telemetry.py",
+    "backend/app/database/session.py",
+    "backend/app/main.py",
+    "backend/app/models/__init__.py",
+    "backend/app/repositories/talent.py",
+    "backend/app/schemas/common.py",
+    "backend/app/schemas/ml.py",
+    "backend/app/schemas/talent.py",
+    "backend/app/services/auth_service.py",
+    "backend/app/services/intelligence_service.py",
+    "backend/app/services/mlops_service.py",
+    "backend/app/services/organization_service.py",
+    "backend/app/services/talent_service.py",
+    "backend/app/workers/celery_app.py",
+    "backend/app/workers/tasks.py",
+    "backend/tests/conftest.py",
+    "backend/tests/test_f01_global_model_promotion.py",
+    "backend/tests/test_f02_rbac_invitations_ownership.py",
+    "docker-compose.prod.yml",
+    "docker-compose.yml",
+    "docs/DEPLOYMENT.md",
+    "frontend/package-lock.json",
+    "frontend/package.json",
+    "frontend/src/App.tsx",
+    "frontend/src/api/client.ts",
+    "frontend/src/components/Layout.tsx",
+    "frontend/src/components/StateViews.tsx",
+    "frontend/src/context/AuthContext.tsx",
+    "frontend/src/index.css",
+    "frontend/src/pages/CandidateProfilePage.tsx",
+    "frontend/src/pages/CandidatesPage.tsx",
+    "frontend/src/pages/CareerPathPage.tsx",
+    "frontend/src/pages/ExperimentsPage.tsx",
+    "frontend/src/pages/JobDetailsPage.tsx",
+    "frontend/src/pages/JobsPage.tsx",
+    "frontend/src/pages/LoginPage.tsx",
+    "frontend/src/pages/MatchingPage.tsx",
+    "frontend/src/pages/ModelVersionsPage.tsx",
+    "frontend/src/pages/MonitoringPage.tsx",
+    "frontend/src/pages/OverviewPage.tsx",
+    "frontend/src/pages/RankingPage.tsx",
+    "frontend/src/pages/SettingsPage.tsx",
+    "frontend/src/pages/SkillGapPage.tsx",
+    "frontend/src/test/setup.ts",
+    "frontend/src/types/api.ts",
+    "frontend/tailwind.config.js",
+    "infrastructure/docker/Dockerfile.backend",
+    "infrastructure/docker/Dockerfile.frontend",
+    "infrastructure/docker/Dockerfile.gpu",
+    "infrastructure/grafana/dashboards/talent-intelligence.json",
+    "infrastructure/nginx/frontend.conf",
+    "infrastructure/nginx/nginx.conf",
+    "infrastructure/prometheus/alerts.yml",
+    "infrastructure/prometheus/prometheus.yml",
+    "ml/inference/client.py",
+    "ml/inference/engine.py",
+    "ml/inference/server.py",
+    "ml/monitoring/drift.py",
+    "ml/preprocessing/resume_parser.py",
+    "ml/registry/store.py",
+    "ml/tests/test_f03_data_integrity_and_governance.py",
+    "ml/training/evaluate.py",
+    "ml/training/export.py",
+    "ml/training/train.py",
+    "ml/training/utils.py",
+    "pyproject.toml",
+    "scripts/locustfile.py",
+    "scripts/verify_docker_compose_e2e.py"
+  ],
+  "new_files": [
+    ".ev.py",
+    ".gitattributes",
+    "PRODUCTION_DEPLOYMENT_RUNBOOK.md",
+    "PRODUCTION_HARDENING_EVIDENCE.json",
+    "PRODUCTION_HARDENING_REPORT.md",
+    "PRODUCTION_READINESS_STATUS.md",
+    "backend/alembic/versions/0004_tenant_recency_and_retention_indexes.py",
+    "backend/app/core/mailer.py",
+    "backend/app/core/middleware.py",
+    "backend/app/core/runtime_metrics.py",
+    "backend/app/workers/maintenance.py",
+    "backend/tests/test_integration_postgres_redis.py",
+    "backend/tests/test_production_hardening_integrity.py",
+    "backend/tests/test_production_hardening_security.py",
+    "constraints.txt",
+    "frontend/e2e/workflows.spec.ts",
+    "frontend/eslint.config.js",
+    "frontend/src/__tests__/hardening.test.tsx",
+    "frontend/src/components/EntityPicker.tsx",
+    "frontend/src/components/ErrorBoundary.tsx",
+    "frontend/src/components/Field.tsx",
+    "frontend/src/components/LanguageToggle.tsx",
+    "frontend/src/components/Modal.tsx",
+    "frontend/src/components/OriginBadge.tsx",
+    "frontend/src/components/Pagination.tsx",
+    "frontend/src/hooks/useDebouncedValue.ts",
+    "frontend/src/i18n/I18nContext.tsx",
+    "frontend/src/i18n/ar.ts",
+    "frontend/src/i18n/en.ts",
+    "frontend/src/lib/splitList.ts",
+    "frontend/src/pages/InvitePage.tsx",
+    "infrastructure/prometheus/scrape.prod/node.yml",
+    "ml/features/education.py",
+    "ml/inference/errors.py",
+    "ml/registry/evidence.py",
+    "ml/registry/locking.py",
+    "ml/tests/conftest.py",
+    "ml/tests/test_production_hardening_ml.py",
+    "scripts/backup.sh",
+    "scripts/restore.sh",
+    "scripts/verify_restore.sh",
+    "scripts/verify_worker_recovery.py"
+  ]
+}
