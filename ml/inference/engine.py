@@ -36,6 +36,7 @@ from ml.models.career_path import CareerPathConfig, CareerPathRecommenderNet
 from ml.models.matching import DualEncoderMatchingModel, MatchingModelConfig
 from ml.models.ranking import RANKING_FEATURE_NAMES, CandidateRankerNet, RankingModelConfig
 from ml.models.skill_gap import SkillGapConfig, SkillGapPredictorNet
+from ml.preprocessing.skill_extractor import normalize_skill_list
 from ml.preprocessing.text import format_candidate_text, format_job_text
 from ml.preprocessing.tokenizer import TalentTokenizer
 from ml.registry.store import ModelRegistry, RegisteredModelRecord
@@ -156,6 +157,7 @@ class InferenceEngine:
         self._loaded: dict[tuple[str, str], _LoadedArtifact] = {}
         self._load_errors: dict[str, str] = {}
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="tip-infer")
+        self._thread_local = threading.local()
 
     def shutdown(self) -> None:
         self._executor.shutdown(wait=False)
@@ -268,7 +270,22 @@ class InferenceEngine:
                 )
 
     def _run_with_timeout(self, fn: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        future = self._executor.submit(fn, *args, **kwargs)
+        # Guard against re-entrant submission onto the same bounded executor (STG-BUG-01):
+        # if already running inside a worker thread of this engine, execute inline instead
+        # of blocking the worker waiting on a nested future from an exhausted pool.
+        if getattr(self._thread_local, "in_executor", False):
+            res_inline: dict[str, Any] = fn(*args, **kwargs)
+            return res_inline
+
+        def _wrapped() -> dict[str, Any]:
+            self._thread_local.in_executor = True
+            try:
+                out: dict[str, Any] = fn(*args, **kwargs)
+                return out
+            finally:
+                self._thread_local.in_executor = False
+
+        future = self._executor.submit(_wrapped)
         try:
             res: dict[str, Any] = future.result(timeout=self.timeout_seconds)
             return res
@@ -311,7 +328,7 @@ class InferenceEngine:
         missing_keys: list[str] = []
 
         for idx, cand in enumerate(candidates):
-            norm_skills = [self.taxonomy.normalize_skill(s)[0] for s in cand.skills]
+            norm_skills = normalize_skill_list(cand.skills, self.taxonomy)
             key = self._cache_key(
                 "cand",
                 ver,
@@ -377,8 +394,9 @@ class InferenceEngine:
         assert artifact.tokenizer is not None
         ver = artifact.record.version
 
-        req_norm = [self.taxonomy.normalize_skill(s)[0] for s in job.required_skills]
-        pref_norm = [self.taxonomy.normalize_skill(s)[0] for s in job.preferred_skills]
+        req_norm = normalize_skill_list(job.required_skills, self.taxonomy)
+        req_norm_set = set(req_norm)
+        pref_norm = [s for s in normalize_skill_list(job.preferred_skills, self.taxonomy) if s not in req_norm_set]
         key = self._cache_key(
             "job",
             ver,
@@ -425,9 +443,9 @@ class InferenceEngine:
         similarity: float,
         calibrated_conf: float,
     ) -> dict[str, Any]:
-        c_set = {self.taxonomy.normalize_skill(s)[0] for s in candidate.skills}
-        req_set = {self.taxonomy.normalize_skill(s)[0] for s in job.required_skills}
-        pref_set = {self.taxonomy.normalize_skill(s)[0] for s in job.preferred_skills}
+        c_set = set(normalize_skill_list(candidate.skills, self.taxonomy))
+        req_set = set(normalize_skill_list(job.required_skills, self.taxonomy))
+        pref_set = set(normalize_skill_list(job.preferred_skills, self.taxonomy)) - req_set
 
         matched_req = sorted(c_set & req_set)
         missing_req = sorted(req_set - c_set)
@@ -481,6 +499,97 @@ class InferenceEngine:
         first: dict[str, Any] = results["results"][0]
         return first
 
+    def _batch_match_sync(
+        self,
+        candidates: list[CandidatePayload],
+        job: JobPayload,
+        model_version: str | None = None,
+    ) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        artifact = self._get_or_load("matching", model_version)
+        model = artifact.model
+        assert isinstance(model, DualEncoderMatchingModel)
+
+        cand_embs = self._encode_candidates(candidates, artifact)
+        job_emb = self._encode_job(job, artifact)
+        sims = np.matmul(cand_embs, job_emb).astype(np.float32)
+
+        # Stage 2: Cross-Attention Reranking when active on loaded model (F-12)
+        cross_reranked = False
+        if model.cross_attention is not None and artifact.tokenizer is not None:
+            top_k = min(len(candidates), self.max_batch_size)
+            top_indices = np.argsort(-sims)[:top_k].tolist()
+            j_txt = format_job_text(
+                title=job.title,
+                required_skills=job.required_skills,
+                preferred_skills=job.preferred_skills,
+                min_experience_years=job.min_experience_years,
+                education_requirement=job.education_requirement,
+                description=job.description,
+                responsibilities=job.responsibilities,
+            )
+            c_txts = [
+                format_candidate_text(
+                    current_role=candidates[i].current_role,
+                    skills=candidates[i].skills,
+                    years_experience=candidates[i].years_experience,
+                    education=candidates[i].education_level,
+                    summary=candidates[i].summary,
+                    certifications=candidates[i].certifications,
+                    job_history=candidates[i].job_history,
+                )
+                for i in top_indices
+            ]
+            max_len = model.config.max_length
+            c_ids, c_mask = artifact.tokenizer.encode_batch(c_txts, max_length=max_len)
+            j_ids, j_mask = artifact.tokenizer.encode_batch([j_txt] * len(top_indices), max_length=max_len)
+            with torch.inference_mode():
+                c_ids_t = torch.tensor(c_ids, dtype=torch.long, device=self.device)
+                c_mask_t = torch.tensor(c_mask, dtype=torch.long, device=self.device)
+                j_ids_t = torch.tensor(j_ids, dtype=torch.long, device=self.device)
+                j_mask_t = torch.tensor(j_mask, dtype=torch.long, device=self.device)
+                with torch.amp.autocast(device_type=self.device.type, enabled=self.use_amp):
+                    _, c_tokens = model.text_encoder(c_ids_t, c_mask_t)
+                    _, j_tokens = model.text_encoder(j_ids_t, j_mask_t)
+                    cross_scores = model.cross_attention(c_tokens, c_mask_t, j_tokens, j_mask_t).cpu().numpy()
+            for local_pos, cand_idx in enumerate(top_indices):
+                sims[cand_idx] = float(0.7 * sims[cand_idx] + 0.3 * float(cross_scores[local_pos]))
+            cross_reranked = True
+
+        with torch.inference_mode():
+            sim_t = torch.tensor(sims, dtype=torch.float32, device=self.device)
+            cal_probs = model.calibration(sim_t).cpu().numpy()
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        per_item_ms = elapsed_ms / max(1, len(candidates))
+        items: list[dict[str, Any]] = []
+        for idx, cand in enumerate(candidates):
+            sim_val = float(sims[idx])
+            conf_val = float(np.clip(cal_probs[idx], 0.0, 1.0))
+            items.append(
+                {
+                    "candidate_id": cand.candidate_id,
+                    "job_id": job.job_id,
+                    "model_version": artifact.record.version,
+                    "data_origin": artifact.record.data_origin,
+                    "similarity_score": round(sim_val, 4),
+                    "calibrated_confidence": round(conf_val, 4),
+                    "raw_similarity_score": sim_val,
+                    "raw_calibrated_confidence": conf_val,
+                    "cross_attention_reranked": cross_reranked,
+                    "calibration_target": "binary_semantic_match_validation_split",
+                    "explanation": self._build_explanation(cand, job, sim_val, conf_val),
+                    "latency_ms": round(per_item_ms, 3),
+                }
+            )
+        return {
+            "model_version": artifact.record.version,
+            "device": str(self.device),
+            "cross_attention_reranked": cross_reranked,
+            "total_latency_ms": round(elapsed_ms, 3),
+            "results": items,
+        }
+
     def batch_match(
         self,
         candidates: list[CandidatePayload],
@@ -490,93 +599,7 @@ class InferenceEngine:
         if not candidates:
             return {"model_version": model_version or "none", "device": str(self.device), "results": []}
 
-        def _execute() -> dict[str, Any]:
-            t0 = time.perf_counter()
-            artifact = self._get_or_load("matching", model_version)
-            model = artifact.model
-            assert isinstance(model, DualEncoderMatchingModel)
-
-            cand_embs = self._encode_candidates(candidates, artifact)
-            job_emb = self._encode_job(job, artifact)
-            sims = np.matmul(cand_embs, job_emb).astype(np.float32)
-
-            # Stage 2: Cross-Attention Reranking when active on loaded model (F-12)
-            cross_reranked = False
-            if model.cross_attention is not None and artifact.tokenizer is not None:
-                top_k = min(len(candidates), self.max_batch_size)
-                top_indices = np.argsort(-sims)[:top_k].tolist()
-                j_txt = format_job_text(
-                    title=job.title,
-                    required_skills=job.required_skills,
-                    preferred_skills=job.preferred_skills,
-                    min_experience_years=job.min_experience_years,
-                    education_requirement=job.education_requirement,
-                    description=job.description,
-                    responsibilities=job.responsibilities,
-                )
-                c_txts = [
-                    format_candidate_text(
-                        current_role=candidates[i].current_role,
-                        skills=candidates[i].skills,
-                        years_experience=candidates[i].years_experience,
-                        education=candidates[i].education_level,
-                        summary=candidates[i].summary,
-                        certifications=candidates[i].certifications,
-                        job_history=candidates[i].job_history,
-                    )
-                    for i in top_indices
-                ]
-                max_len = model.config.max_length
-                c_ids, c_mask = artifact.tokenizer.encode_batch(c_txts, max_length=max_len)
-                j_ids, j_mask = artifact.tokenizer.encode_batch([j_txt] * len(top_indices), max_length=max_len)
-                with torch.inference_mode():
-                    c_ids_t = torch.tensor(c_ids, dtype=torch.long, device=self.device)
-                    c_mask_t = torch.tensor(c_mask, dtype=torch.long, device=self.device)
-                    j_ids_t = torch.tensor(j_ids, dtype=torch.long, device=self.device)
-                    j_mask_t = torch.tensor(j_mask, dtype=torch.long, device=self.device)
-                    with torch.amp.autocast(device_type=self.device.type, enabled=self.use_amp):
-                        _, c_tokens = model.text_encoder(c_ids_t, c_mask_t)
-                        _, j_tokens = model.text_encoder(j_ids_t, j_mask_t)
-                        cross_scores = model.cross_attention(c_tokens, c_mask_t, j_tokens, j_mask_t).cpu().numpy()
-                for local_pos, cand_idx in enumerate(top_indices):
-                    sims[cand_idx] = float(0.7 * sims[cand_idx] + 0.3 * float(cross_scores[local_pos]))
-                cross_reranked = True
-
-            with torch.inference_mode():
-                sim_t = torch.tensor(sims, dtype=torch.float32, device=self.device)
-                cal_probs = model.calibration(sim_t).cpu().numpy()
-
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            per_item_ms = elapsed_ms / max(1, len(candidates))
-            items: list[dict[str, Any]] = []
-            for idx, cand in enumerate(candidates):
-                sim_val = float(sims[idx])
-                conf_val = float(np.clip(cal_probs[idx], 0.0, 1.0))
-                items.append(
-                    {
-                        "candidate_id": cand.candidate_id,
-                        "job_id": job.job_id,
-                        "model_version": artifact.record.version,
-                        "data_origin": artifact.record.data_origin,
-                        "similarity_score": round(sim_val, 4),
-                        "calibrated_confidence": round(conf_val, 4),
-                        "raw_similarity_score": sim_val,
-                        "raw_calibrated_confidence": conf_val,
-                        "cross_attention_reranked": cross_reranked,
-                        "calibration_target": "binary_semantic_match_validation_split",
-                        "explanation": self._build_explanation(cand, job, sim_val, conf_val),
-                        "latency_ms": round(per_item_ms, 3),
-                    }
-                )
-            return {
-                "model_version": artifact.record.version,
-                "device": str(self.device),
-                "cross_attention_reranked": cross_reranked,
-                "total_latency_ms": round(elapsed_ms, 3),
-                "results": items,
-            }
-
-        return self._run_with_timeout(_execute)
+        return self._run_with_timeout(self._batch_match_sync, candidates, job, model_version)
 
     def rank_candidates(
         self,
@@ -596,7 +619,8 @@ class InferenceEngine:
             assert isinstance(rank_model, CandidateRankerNet)
 
             effective_match_ver = matching_version or rank_art.extra.get("upstream_matching_version")
-            match_out = self.batch_match(candidates, job, model_version=effective_match_ver)
+            # Call _batch_match_sync directly on this worker thread to prevent re-entrant executor deadlock (STG-BUG-01)
+            match_out = self._batch_match_sync(candidates, job, model_version=effective_match_ver)
             match_by_cid = {r["candidate_id"]: r for r in match_out["results"]}
 
             job_cat = job.role_category or self._infer_role_category(
@@ -686,11 +710,11 @@ class InferenceEngine:
             model = art.model
             assert isinstance(model, SkillGapPredictorNet)
 
-            c_norm = [self.taxonomy.normalize_skill(s)[0] for s in candidate.skills]
-            req_norm = [self.taxonomy.normalize_skill(s)[0] for s in job.required_skills]
-            pref_norm = [self.taxonomy.normalize_skill(s)[0] for s in job.preferred_skills]
-            c_set = set(c_norm)
+            c_norm = normalize_skill_list(candidate.skills, self.taxonomy)
+            req_norm = normalize_skill_list(job.required_skills, self.taxonomy)
             req_set = set(req_norm)
+            pref_norm = [s for s in normalize_skill_list(job.preferred_skills, self.taxonomy) if s not in req_set]
+            c_set = set(c_norm)
             pref_set = set(pref_norm)
 
             c_vec = torch.tensor([self.taxonomy.encode_skills_multihot(c_norm)], dtype=torch.float32, device=self.device)
@@ -785,7 +809,7 @@ class InferenceEngine:
             model = art.model
             assert isinstance(model, CareerPathRecommenderNet)
 
-            c_norm = [self.taxonomy.normalize_skill(s)[0] for s in candidate.skills]
+            c_norm = normalize_skill_list(candidate.skills, self.taxonomy)
             c_set = set(c_norm)
             current_cat = candidate.current_role_category or self._infer_role_category(
                 candidate.current_role, c_norm
