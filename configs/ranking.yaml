@@ -1,5 +1,5 @@
 model_type: ranking
-version: v2
+version: v3
 stage: experimental
 promote_to_production: false
 allow_overwrite_non_prod: false
@@ -19,6 +19,10 @@ model:
   ranking_mode: listwise
   hidden_dims: [64, 32]
   dropout: 0.15
+  use_model_a_oof: true
+  upstream_matching_version: v2
+  oof_folds: 3
+  oof_epochs: 4
 
 training:
   device: auto

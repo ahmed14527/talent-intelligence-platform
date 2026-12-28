@@ -38,6 +38,7 @@ from ml.training.train import (
     _build_ranking_groups,
     _filter_evaluable_groups,
     _prepare_matching_records,
+    _score_pairs_with_matching_model,
 )
 from ml.training.utils import DEGREE_TO_IDX, get_git_revision
 
@@ -125,7 +126,27 @@ def evaluate_registered_model(
                 r_model = CandidateRankerNet(RankingModelConfig(**cfg_d))
                 r_model.load_state_dict(payload["model_state_dict"])
                 r_model.eval()
-                groups = _build_ranking_groups(bundle, taxonomy)
+                upstream_ver = payload.get("upstream_matching_version")
+                pair_scores: dict[tuple[str, str], tuple[float, float]] | None = None
+                if upstream_ver:
+                    m_rec = registry.get_version("matching", upstream_ver)
+                    if m_rec is not None:
+                        m_ckpt = registry.verify_artifact_integrity(m_rec, check_manifest=False)
+                        m_payload = torch.load(m_ckpt, map_location="cpu", weights_only=False)
+                        m_cfg = MatchingModelConfig(**m_payload["model_config"])
+                        m_model = DualEncoderMatchingModel(m_cfg)
+                        m_model.load_state_dict(m_payload["model_state_dict"])
+                        m_model.eval()
+                        m_tok = TalentTokenizer.load(
+                            Path(m_rec.artifact_dir) / "tokenizer.json",
+                            max_length=m_cfg.max_length,
+                            expected_sha256=m_rec.tokenizer_checksum_sha256,
+                        )
+                        m_splits, _ = _prepare_matching_records(bundle, taxonomy)
+                        pair_scores = _score_pairs_with_matching_model(
+                            m_model, m_tok, m_splits["test"], taxonomy, torch.device("cpu")
+                        )
+                groups = _build_ranking_groups(bundle, taxonomy, pair_matching_scores=pair_scores)
                 eval_g, audit = _filter_evaluable_groups(groups["test"])
                 eff_g = eval_g or groups["test"]
                 eval_pairs = []
