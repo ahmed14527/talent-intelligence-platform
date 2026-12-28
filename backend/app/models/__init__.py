@@ -54,6 +54,9 @@ class User(Base, TimestampMixin):
     full_name: Mapped[str] = mapped_column(String(200), nullable=False)
     password_hash: Mapped[str] = mapped_column(String(512), nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    is_platform_admin: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="false", nullable=False
+    )
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     memberships: Mapped[list[Membership]] = relationship(
@@ -87,6 +90,40 @@ class Membership(Base, TimestampMixin):
             name="membership_valid_role",
         ),
         Index("ix_memberships_org_user", "organization_id", "user_id"),
+    )
+
+
+class OrganizationInvitation(Base, TimestampMixin):
+    """Single-use, expiring, org-scoped invitation requiring explicit recipient consent."""
+
+    __tablename__ = "organization_invitations"
+
+    id: Mapped[uuid.UUID] = mapped_column(GUID(), primary_key=True, default=uuid.uuid4)
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        GUID(), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    invited_email: Mapped[str] = mapped_column(String(320), nullable=False, index=True)
+    role: Mapped[str] = mapped_column(String(40), nullable=False, default="recruiter")
+    token_hash: Mapped[str] = mapped_column(String(128), nullable=False, unique=True, index=True)
+    invited_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        GUID(), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending")
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    accepted_by_user_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        CheckConstraint(
+            "role IN ('admin', 'recruiter', 'ml_engineer', 'viewer')",
+            name="org_invitation_non_owner_role",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'accepted', 'revoked', 'expired')",
+            name="org_invitation_valid_status",
+        ),
+        Index("ix_org_invitations_org_email_status", "organization_id", "invited_email", "status"),
     )
 
 
