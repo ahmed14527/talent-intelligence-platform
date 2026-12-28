@@ -16,6 +16,29 @@ from typing import Any
 
 import pandas as pd
 
+STANDARD_DATA_ORIGINS: tuple[str, ...] = (
+    "synthetic",
+    "public_licensed",
+    "consented_real_world",
+    "internal_annotated",
+)
+# Legacy origin labels kept solely for backward-compatible reading of historical artifacts.
+LEGACY_REAL_ORIGINS: tuple[str, ...] = ("real_public", "proprietary")
+VALID_DATA_ORIGINS: tuple[str, ...] = STANDARD_DATA_ORIGINS + LEGACY_REAL_ORIGINS
+TRUSTED_REAL_DATA_ORIGINS: frozenset[str] = frozenset(
+    {"public_licensed", "consented_real_world", "internal_annotated", "real_public", "proprietary"}
+)
+
+
+def validate_data_origin(origin: str) -> str:
+    """Validate that a dataset origin label belongs to the trusted taxonomy."""
+    norm = str(origin).strip().lower()
+    if norm not in VALID_DATA_ORIGINS:
+        raise ValueError(
+            f"Unsupported data_origin '{origin}'. Must be one of {STANDARD_DATA_ORIGINS}."
+        )
+    return norm
+
 
 @dataclass(frozen=True)
 class DatasetMetadata:
@@ -25,7 +48,7 @@ class DatasetMetadata:
     version: str
     source: str
     license: str
-    data_origin: str  # "real_public", "proprietary", or "synthetic"
+    data_origin: str  # "synthetic" | "public_licensed" | "consented_real_world" | "internal_annotated"
     collection_date: str
     label_definition: str
     known_limitations: list[str]

@@ -9,6 +9,7 @@ from pathlib import Path
 import pandas as pd
 
 from ml.datasets.base import DatasetAdapter, DatasetBundle, save_dataset_metadata
+from ml.datasets.splits import SplitManifest, SplitStrategy, apply_split_strategy
 from ml.datasets.synthetic import SyntheticTalentAdapter
 from ml.datasets.taxonomy import get_taxonomy
 from ml.datasets.validation import DataQualityReport, validate_dataset_bundle
@@ -57,13 +58,26 @@ def run_data_pipeline(
     output_dir: Path | str,
     adapter: DatasetAdapter | None = None,
     seed: int = 42,
+    split_strategy: SplitStrategy | None = None,
 ) -> tuple[DatasetBundle, DataQualityReport]:
-    """Execute ingestion, cleaning, validation, and versioned artifact persistence."""
+    """Execute ingestion, cleaning, optional entity-aware splitting, validation, and persistence."""
     selected_adapter = adapter or SyntheticTalentAdapter(seed=seed)
     raw_bundle = selected_adapter.load()
     cleaned = clean_and_deduplicate(raw_bundle)
+
+    split_manifest: SplitManifest | None = None
+    effective_strategy: SplitStrategy = split_strategy or "job_disjoint"
+    if split_strategy is not None:
+        cleaned, split_manifest = apply_split_strategy(
+            cleaned, split_strategy=split_strategy, seed=seed
+        )
+
     report = validate_dataset_bundle(
-        cleaned.candidates, cleaned.jobs, cleaned.pairs, cleaned.career_transitions
+        cleaned.candidates,
+        cleaned.jobs,
+        cleaned.pairs,
+        cleaned.career_transitions,
+        split_strategy=effective_strategy,
     )
     if not report.valid:
         raise ValueError(f"Dataset validation failed: {report.errors}")
@@ -75,6 +89,8 @@ def run_data_pipeline(
     cleaned.pairs.to_csv(out / "pairs.csv", index=False)
     cleaned.career_transitions.to_csv(out / "career_transitions.csv", index=False)
     save_dataset_metadata(cleaned.metadata, out / "dataset_metadata.json")
+    if split_manifest is not None:
+        split_manifest.save(out / "split_manifest.json")
     (out / "quality_report.json").write_text(
         json.dumps({"valid": report.valid, "errors": report.errors, "statistics": report.statistics}, indent=2),
         encoding="utf-8",
