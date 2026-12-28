@@ -7,30 +7,57 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tip_password}
       POSTGRES_DB: ${POSTGRES_DB:-tip_db}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    networks:
+      - internal_net
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-tip_user} -d ${POSTGRES_DB:-tip_db}"]
       interval: 10s
       timeout: 5s
+      start_period: 10s
       retries: 5
 
   redis:
     image: redis:7-alpine
     restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes"]
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
+    networks:
+      - internal_net
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
       timeout: 3s
+      start_period: 5s
       retries: 5
 
+  ml-inference:
+    image: tip-backend:latest
+    restart: unless-stopped
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      MODEL_REGISTRY_DIR: /app/models_store
+      INFERENCE_DEVICE: ${INFERENCE_DEVICE:-cpu}
+      INFERENCE_SERVICE_SECRET: ${INFERENCE_SERVICE_SECRET:-dev-only-inference-service-secret-replace-in-prod-000000}
+    volumes:
+      - ./models_store:/app/models_store:ro
+    networks:
+      - internal_net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/ready', timeout=4)"]
+      interval: 20s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+    command: ["uvicorn", "ml.inference.server:app", "--host", "0.0.0.0", "--port", "8001"]
+
   backend:
+    image: tip-backend:latest
     build:
       context: .
       dockerfile: infrastructure/docker/Dockerfile.backend
@@ -43,28 +70,45 @@ services:
       CELERY_RESULT_BACKEND: redis://redis:6379/2
       CELERY_TASK_ALWAYS_EAGER: "false"
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:-dev-compose-secret-key-replace-before-production-00000000}
+      INFERENCE_MODE: ${INFERENCE_MODE:-remote}
+      INFERENCE_SERVICE_URL: http://ml-inference:8001
+      INFERENCE_SERVICE_SECRET: ${INFERENCE_SERVICE_SECRET:-dev-only-inference-service-secret-replace-in-prod-000000}
       MODEL_REGISTRY_DIR: /app/models_store
       MLFLOW_TRACKING_URI: http://mlflow:5000
       INFERENCE_DEVICE: ${INFERENCE_DEVICE:-cpu}
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-127.0.0.1/32,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
+      RATE_LIMIT_BACKEND: ${RATE_LIMIT_BACKEND:-redis}
+      CLAMAV_ENABLED: ${CLAMAV_ENABLED:-false}
+      CLAMAV_HOST: ${CLAMAV_HOST:-clamav}
+      CLAMAV_PORT: ${CLAMAV_PORT:-3310}
       CORS_ORIGINS: http://localhost:5173,http://localhost:8080,http://localhost
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       - ./models_store:/app/models_store
       - uploads_data:/app/artifacts/uploads
+    networks:
+      - internal_net
+      - edge_net
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
+      ml-inference:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=4)"]
+      interval: 20s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
     command: >
       sh -c "alembic -c backend/alembic.ini upgrade head &&
       uvicorn backend.app.main:app --host 0.0.0.0 --port 8000"
 
   celery-worker:
-    build:
-      context: .
-      dockerfile: infrastructure/docker/Dockerfile.backend
+    image: tip-backend:latest
     restart: unless-stopped
     environment:
       APP_ENV: ${APP_ENV:-development}
@@ -74,48 +118,60 @@ services:
       CELERY_RESULT_BACKEND: redis://redis:6379/2
       CELERY_TASK_ALWAYS_EAGER: "false"
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:-dev-compose-secret-key-replace-before-production-00000000}
+      INFERENCE_MODE: ${INFERENCE_MODE:-remote}
+      INFERENCE_SERVICE_URL: http://ml-inference:8001
+      INFERENCE_SERVICE_SECRET: ${INFERENCE_SERVICE_SECRET:-dev-only-inference-service-secret-replace-in-prod-000000}
       MODEL_REGISTRY_DIR: /app/models_store
     volumes:
-      - ./models_store:/app/models_store
+      - ./models_store:/app/models_store:ro
+    networks:
+      - internal_net
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
+      ml-inference:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A backend.app.workers.celery_app:celery_app inspect ping --timeout 5 | grep -q pong"]
+      interval: 30s
+      timeout: 10s
+      start_period: 25s
+      retries: 3
     command: ["celery", "-A", "backend.app.workers.celery_app:celery_app", "worker", "--loglevel=info", "--concurrency=2"]
 
-  ml-inference:
-    build:
-      context: .
-      dockerfile: infrastructure/docker/Dockerfile.backend
-    restart: unless-stopped
-    environment:
-      MODEL_REGISTRY_DIR: /app/models_store
-      INFERENCE_DEVICE: ${INFERENCE_DEVICE:-cpu}
-    ports:
-      - "8001:8001"
-    volumes:
-      - ./models_store:/app/models_store
-    command: ["uvicorn", "ml.inference.server:app", "--host", "0.0.0.0", "--port", "8001"]
-
   mlflow:
-    build:
-      context: .
-      dockerfile: infrastructure/docker/Dockerfile.backend
+    image: tip-backend:latest
     restart: unless-stopped
     ports:
-      - "5000:5000"
+      - "127.0.0.1:5000:5000"
     volumes:
       - ./mlruns:/app/mlruns
+    networks:
+      - internal_net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 25s
+      retries: 3
     command: ["mlflow", "server", "--host", "0.0.0.0", "--port", "5000", "--backend-store-uri", "file:///app/mlruns", "--default-artifact-root", "file:///app/mlruns"]
 
   frontend:
+    image: tip-frontend:latest
     build:
       context: .
       dockerfile: infrastructure/docker/Dockerfile.frontend
     restart: unless-stopped
-    ports:
-      - "3000:80"
+    networks:
+      - edge_net
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/"]
+      interval: 30s
+      timeout: 3s
+      start_period: 10s
+      retries: 3
 
   nginx:
     image: nginx:1.27-alpine
@@ -124,25 +180,42 @@ services:
       - "8080:80"
     volumes:
       - ./infrastructure/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    networks:
+      - edge_net
     depends_on:
-      - backend
-      - frontend
+      backend:
+        condition: service_healthy
+      frontend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/health"]
+      interval: 20s
+      timeout: 4s
+      start_period: 10s
+      retries: 3
 
   prometheus:
     image: prom/prometheus:v2.55.1
     restart: unless-stopped
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     volumes:
       - ./infrastructure/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./infrastructure/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
       - prometheus_data:/prometheus
+    networks:
+      - internal_net
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9090/-/healthy"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
 
   grafana:
     image: grafana/grafana:11.3.0
     restart: unless-stopped
     ports:
-      - "3001:3000"
+      - "127.0.0.1:3001:3000"
     environment:
       GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
@@ -150,8 +223,22 @@ services:
       - ./infrastructure/grafana/provisioning:/etc/grafana/provisioning:ro
       - ./infrastructure/grafana/dashboards:/var/lib/grafana/dashboards:ro
       - grafana_data:/var/lib/grafana
+    networks:
+      - internal_net
     depends_on:
-      - prometheus
+      prometheus:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+networks:
+  internal_net:
+    driver: bridge
+  edge_net:
+    driver: bridge
 
 volumes:
   postgres_data:

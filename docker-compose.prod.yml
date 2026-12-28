@@ -1,13 +1,37 @@
 # Production-oriented Docker Compose overlay
 # Usage: docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+# Enforces secret injection via environment variables and removes host port publishing
+# for internal services (only Nginx faces external traffic).
 services:
+  postgres:
+    ports: !reset []
+
+  redis:
+    ports: !reset []
+
+  mlflow:
+    ports: !reset []
+
+  prometheus:
+    ports: !reset []
+
+  grafana:
+    ports: !reset []
+
   backend:
+    ports: !reset []
     environment:
       APP_ENV: production
       DEBUG: "false"
       LOG_LEVEL: INFO
       LOG_FORMAT: json
       OTEL_ENABLED: "true"
+      INFERENCE_MODE: remote
+      INFERENCE_SERVICE_URL: http://ml-inference:8001
+      INFERENCE_SERVICE_SECRET: ${INFERENCE_SERVICE_SECRET:?INFERENCE_SERVICE_SECRET is required in production}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY is required in production}
+      RATE_LIMIT_BACKEND: redis
+      CLAMAV_ENABLED: "true"
     deploy:
       resources:
         limits:
@@ -20,6 +44,10 @@ services:
   celery-worker:
     environment:
       APP_ENV: production
+      INFERENCE_MODE: remote
+      INFERENCE_SERVICE_URL: http://ml-inference:8001
+      INFERENCE_SERVICE_SECRET: ${INFERENCE_SERVICE_SECRET:?INFERENCE_SERVICE_SECRET is required in production}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY is required in production}
     deploy:
       resources:
         limits:
@@ -27,8 +55,15 @@ services:
           cpus: "2.0"
 
   ml-inference:
+    environment:
+      APP_ENV: production
+      INFERENCE_SERVICE_SECRET: ${INFERENCE_SERVICE_SECRET:?INFERENCE_SERVICE_SECRET is required in production}
     deploy:
       resources:
         limits:
           memory: 3G
           cpus: "2.0"
+
+networks:
+  internal_net:
+    internal: true
