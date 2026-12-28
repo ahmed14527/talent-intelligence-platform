@@ -1,0 +1,40 @@
+# syntax=docker/dockerfile:1.7
+# GPU-enabled ML training and online inference image (CUDA 12.4 runtime)
+FROM nvidia/cuda:12.4.1-runtime-ubuntu22.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3.12 python3.12-venv python3-pip \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN groupadd --system mluser && useradd --system --gid mluser --create-home mluser
+
+WORKDIR /app
+
+COPY pyproject.toml requirements-ml.txt ./
+COPY ml ./ml
+COPY backend ./backend
+COPY configs ./configs
+COPY data/taxonomy ./data/taxonomy
+
+RUN python3.12 -m venv /opt/venv \
+    && /opt/venv/bin/pip install --upgrade pip \
+    && /opt/venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cu124 \
+    && /opt/venv/bin/pip install .
+
+ENV PATH="/opt/venv/bin:$PATH" \
+    INFERENCE_DEVICE=cuda
+
+RUN mkdir -p /app/models_store /app/mlruns && chown -R mluser:mluser /app
+USER mluser
+
+EXPOSE 8001
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=25s --retries=3 \
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3)"
+
+CMD ["uvicorn", "ml.inference.server:app", "--host", "0.0.0.0", "--port", "8001"]

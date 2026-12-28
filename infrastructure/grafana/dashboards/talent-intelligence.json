@@ -1,0 +1,57 @@
+{
+  "uid": "tip-overview",
+  "title": "Talent Intelligence Platform — API & ML Observability",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "HTTP Requests / sec",
+      "gridPos": { "x": 0, "y": 0, "w": 12, "h": 8 },
+      "targets": [{ "expr": "sum by (status_code) (rate(tip_http_requests_total[1m]))", "legendFormat": "{{status_code}}" }]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "API Latency P50 / P95 / P99 (s)",
+      "gridPos": { "x": 12, "y": 0, "w": 12, "h": 8 },
+      "targets": [
+        { "expr": "histogram_quantile(0.50, sum(rate(tip_http_request_latency_seconds_bucket[5m])) by (le))", "legendFormat": "P50" },
+        { "expr": "histogram_quantile(0.95, sum(rate(tip_http_request_latency_seconds_bucket[5m])) by (le))", "legendFormat": "P95" },
+        { "expr": "histogram_quantile(0.99, sum(rate(tip_http_request_latency_seconds_bucket[5m])) by (le))", "legendFormat": "P99" }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "ML Inference Latency P95 by Model (s)",
+      "gridPos": { "x": 0, "y": 8, "w": 12, "h": 8 },
+      "targets": [
+        { "expr": "histogram_quantile(0.95, sum(rate(tip_ml_inference_latency_seconds_bucket[5m])) by (le, model_name))", "legendFormat": "{{model_name}}" }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "gauge",
+      "title": "Prediction Score Drift (PSI)",
+      "gridPos": { "x": 12, "y": 8, "w": 12, "h": 8 },
+      "targets": [{ "expr": "tip_ml_drift_score{metric_type=\"psi\"}", "legendFormat": "{{model_name}}" }],
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "max": 0.5,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 0.1 },
+              { "color": "red", "value": 0.25 }
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

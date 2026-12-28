@@ -1,0 +1,16 @@
+# GPU-enabled ML Inference overlay (requires NVIDIA Container Toolkit)
+# Usage: docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
+services:
+  ml-inference:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/Dockerfile.gpu
+    environment:
+      INFERENCE_DEVICE: cuda
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
