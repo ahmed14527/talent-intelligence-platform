@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class MatchScoreRequest(BaseModel):
@@ -114,6 +114,8 @@ class CareerPathResponse(BaseModel):
 
 
 class ModelPromoteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     model_name: str = Field(..., pattern="^(matching|ranking|skill_gap|career_path)$")
     version: str = Field(..., min_length=1, max_length=64)
 

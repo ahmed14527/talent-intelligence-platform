@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import uuid
 
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
 
 class RegisterRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     email: EmailStr
     password: str = Field(..., min_length=10, max_length=128)
     full_name: str = Field(..., min_length=2, max_length=200)
@@ -47,3 +49,5 @@ class CurrentUserResponse(BaseModel):
     organization_name: str
     role: str
     permissions: list[str]
+    is_platform_admin: bool = False
+    platform_permissions: list[str] = Field(default_factory=list)

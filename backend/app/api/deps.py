@@ -13,10 +13,17 @@ from sqlalchemy.orm import Session
 
 from backend.app.core.config import Settings, get_settings
 from backend.app.core.exceptions import AuthenticationError, AuthorizationError
-from backend.app.core.logging import tenant_id_ctx
-from backend.app.core.security import Permission, decode_access_token, has_permission
+from backend.app.core.logging import request_id_ctx, tenant_id_ctx
+from backend.app.core.security import (
+    Permission,
+    PlatformPermission,
+    decode_access_token,
+    get_platform_permissions,
+    has_permission,
+)
 from backend.app.database.session import get_db
 from backend.app.models import Membership, Organization, User
+from backend.app.repositories.talent import AuditRepository
 from ml.inference.engine import InferenceEngine
 
 _bearer = HTTPBearer(auto_error=False)
@@ -24,7 +31,7 @@ _bearer = HTTPBearer(auto_error=False)
 
 @dataclass(frozen=True)
 class AuthContext:
-    """Verified server-side authentication and tenant context (never client-trusted)."""
+    """Verified server-side authentication, tenant, and platform privilege context."""
 
     user_id: uuid.UUID
     email: str
@@ -32,6 +39,11 @@ class AuthContext:
     organization_id: uuid.UUID
     organization_name: str
     role: str
+    is_platform_admin: bool = False
+    platform_permissions: frozenset[PlatformPermission] = frozenset()
+
+    def has_platform_permission(self, permission: PlatformPermission) -> bool:
+        return self.is_platform_admin and permission in self.platform_permissions
 
 
 def get_current_auth(
@@ -66,6 +78,7 @@ def get_current_auth(
 
     user, membership, org = row
     tenant_id_ctx.set(str(org.id))
+    is_platform_admin = bool(user.is_platform_admin)
     return AuthContext(
         user_id=user.id,
         email=user.email,
@@ -73,16 +86,49 @@ def get_current_auth(
         organization_id=org.id,
         organization_name=org.name,
         role=membership.role,
+        is_platform_admin=is_platform_admin,
+        platform_permissions=get_platform_permissions(is_platform_admin),
     )
 
 
 def require_permission(permission: Permission) -> Callable[[AuthContext], AuthContext]:
-    """Dependency factory enforcing RBAC permission checks."""
+    """Dependency factory enforcing organization-scoped (tenant) RBAC permission checks."""
 
     def _checker(auth: AuthContext = Depends(get_current_auth)) -> AuthContext:
         if not has_permission(auth.role, permission):
             raise AuthorizationError(
                 f"Role '{auth.role}' lacks required permission '{permission.value}'."
+            )
+        return auth
+
+    return _checker
+
+
+def require_platform_permission(
+    permission: PlatformPermission,
+) -> Callable[[AuthContext, Session], AuthContext]:
+    """Dependency factory enforcing platform-level capability checks with denial auditing."""
+
+    def _checker(
+        auth: AuthContext = Depends(get_current_auth),
+        db: Session = Depends(get_db),
+    ) -> AuthContext:
+        if not auth.has_platform_permission(permission):
+            AuditRepository(db).record(
+                organization_id=auth.organization_id,
+                actor_user_id=auth.user_id,
+                action="platform.permission_denied",
+                resource_type="platform_capability",
+                resource_id=permission.value,
+                metadata={
+                    "required_platform_permission": permission.value,
+                    "actor_tenant_role": auth.role,
+                    "request_id": request_id_ctx.get(),
+                },
+            )
+            db.commit()
+            raise AuthorizationError(
+                f"Platform capability '{permission.value}' is required for this global operation."
             )
         return auth
 

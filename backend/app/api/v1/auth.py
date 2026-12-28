@@ -72,6 +72,7 @@ def logout(
 @router.get("/me", response_model=CurrentUserResponse)
 def me(auth: AuthContext = Depends(get_current_auth)) -> CurrentUserResponse:
     perms = sorted(p.value for p in ROLE_PERMISSIONS.get(Role(auth.role), frozenset()))
+    platform_perms = sorted(p.value for p in auth.platform_permissions)
     return CurrentUserResponse(
         user_id=auth.user_id,
         email=auth.email,
@@ -80,4 +81,6 @@ def me(auth: AuthContext = Depends(get_current_auth)) -> CurrentUserResponse:
         organization_name=auth.organization_name,
         role=auth.role,
         permissions=perms,
+        is_platform_admin=auth.is_platform_admin,
+        platform_permissions=platform_perms,
     )

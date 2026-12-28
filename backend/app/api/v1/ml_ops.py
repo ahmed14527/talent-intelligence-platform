@@ -7,8 +7,13 @@ from typing import Any
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
-from backend.app.api.deps import AuthContext, get_inference_engine, require_permission
-from backend.app.core.security import Permission
+from backend.app.api.deps import (
+    AuthContext,
+    get_inference_engine,
+    require_permission,
+    require_platform_permission,
+)
+from backend.app.core.security import Permission, PlatformPermission
 from backend.app.database.session import get_db
 from backend.app.schemas.ml import ModelPromoteRequest
 from backend.app.services.mlops_service import MLOpsService
@@ -41,13 +46,12 @@ def get_model_version(
 @router.post("/models/promote")
 def promote_model(
     payload: ModelPromoteRequest,
-    auth: AuthContext = Depends(require_permission(Permission.ML_MANAGE)),
+    auth: AuthContext = Depends(require_platform_permission(PlatformPermission.PLATFORM_MODEL_PROMOTE)),
     db: Session = Depends(get_db),
     engine: InferenceEngine = Depends(get_inference_engine),
 ) -> dict[str, Any]:
     return MLOpsService(db, engine).promote_model(
-        auth.organization_id,
-        auth.user_id,
+        auth,
         model_name=payload.model_name,
         version=payload.version,
     )

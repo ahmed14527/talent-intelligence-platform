@@ -10,8 +10,12 @@ from typing import Any
 import numpy as np
 from sqlalchemy.orm import Session
 
-from backend.app.core.exceptions import NotFoundError, ValidationAppError
+from backend.app.api.deps import AuthContext
+from backend.app.core.exceptions import AuthorizationError, NotFoundError, ValidationAppError
+from backend.app.core.logging import request_id_ctx
+from backend.app.core.security import PlatformPermission
 from backend.app.core.telemetry import ML_DRIFT_SCORE
+from backend.app.models import User
 from backend.app.repositories.talent import AuditRepository, OrganizationRepository
 from ml.inference.engine import InferenceEngine
 from ml.monitoring.drift import run_drift_analysis
@@ -48,24 +52,88 @@ class MLOpsService:
 
     def promote_model(
         self,
-        organization_id: uuid.UUID,
-        actor_user_id: uuid.UUID,
+        auth: AuthContext,
         *,
         model_name: str,
         version: str,
     ) -> dict[str, Any]:
+        """Promote a registered model version globally (platform-admin capability required).
+
+        Enforces authorization at the service boundary by re-verifying the actor's
+        server-side platform privilege from the database before any registry mutation.
+        """
+        req_id = request_id_ctx.get()
+        actor_user = self.db.get(User, auth.user_id)
+        is_authorized = (
+            actor_user is not None
+            and actor_user.is_active
+            and bool(actor_user.is_platform_admin)
+            and auth.has_platform_permission(PlatformPermission.PLATFORM_MODEL_PROMOTE)
+        )
+        if not is_authorized:
+            self.audit.record(
+                organization_id=auth.organization_id,
+                actor_user_id=auth.user_id,
+                action="ml.model_promote_denied",
+                resource_type="model_version",
+                resource_id=f"{model_name}:{version}",
+                metadata={
+                    "model_name": model_name,
+                    "requested_version": version,
+                    "actor_tenant_role": auth.role,
+                    "platform_authorization_context": "denied",
+                    "result": "denied",
+                    "request_id": req_id,
+                },
+            )
+            self.db.commit()
+            raise AuthorizationError(
+                "Global model promotion requires explicit platform administrator authorization."
+            )
+
+        current_active = self.engine.registry.get_version(model_name)
+        previous_version = (
+            current_active.version
+            if current_active is not None and current_active.stage == "production"
+            else None
+        )
+
         try:
             rec = self.engine.registry.promote_to_production(model_name, version)
         except RegistryError as exc:
+            self.audit.record(
+                organization_id=auth.organization_id,
+                actor_user_id=auth.user_id,
+                action="ml.model_promote_failed",
+                resource_type="model_version",
+                resource_id=f"{model_name}:{version}",
+                metadata={
+                    "model_name": model_name,
+                    "previous_version": previous_version,
+                    "requested_version": version,
+                    "platform_authorization_context": "platform_admin",
+                    "result": "failed",
+                    "request_id": req_id,
+                },
+            )
+            self.db.commit()
             raise ValidationAppError(str(exc)) from exc
 
         self.audit.record(
-            organization_id=organization_id,
-            actor_user_id=actor_user_id,
+            organization_id=auth.organization_id,
+            actor_user_id=auth.user_id,
             action="ml.model_promoted",
             resource_type="model_version",
             resource_id=f"{model_name}:{version}",
-            metadata={"stage": rec.stage},
+            metadata={
+                "model_name": model_name,
+                "previous_version": previous_version,
+                "requested_version": version,
+                "stage": rec.stage,
+                "platform_authorization_context": "platform_admin",
+                "result": "promoted",
+                "request_id": req_id,
+            },
         )
         self.db.commit()
         return rec.to_dict()
