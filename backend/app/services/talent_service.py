@@ -42,6 +42,10 @@ from ml.preprocessing.resume_parser import (
     extract_document,
     parse_resume_text,
 )
+from ml.preprocessing.skill_extractor import (
+    extract_skills_from_entry,
+    parse_job_description,
+)
 from ml.preprocessing.text import sanitize_untrusted_text
 
 
@@ -87,22 +91,33 @@ class CandidateService:
 
         seen_skills: set[str] = set()
         for sk in payload.skills:
-            norm, tax_id = self.taxonomy.normalize_skill(sk.raw_name)
-            if norm in seen_skills:
-                continue
-            seen_skills.add(norm)
-            self.db.add(
-                CandidateSkill(
-                    candidate_id=cand.id,
-                    organization_id=organization_id,
-                    raw_name=sk.raw_name.strip(),
-                    normalized_name=norm,
-                    taxonomy_id=tax_id,
-                    proficiency=sk.proficiency,
-                    years_experience=sk.years_experience,
-                )
+            extracted, _ = extract_skills_from_entry(
+                sk.raw_name,
+                self.taxonomy,
+                requirement_type="candidate",
+                source="explicit",
+                allow_unknown_concise=True,
             )
+            for item in extracted:
+                if item.canonical_name in seen_skills:
+                    continue
+                seen_skills.add(item.canonical_name)
+                self.db.add(
+                    CandidateSkill(
+                        candidate_id=cand.id,
+                        organization_id=organization_id,
+                        raw_name=item.raw_mention[:160],
+                        normalized_name=item.canonical_name[:160],
+                        taxonomy_id=item.taxonomy_id,
+                        proficiency=sk.proficiency,
+                        years_experience=sk.years_experience,
+                    )
+                )
 
+        # Also extract grounded canonical taxonomy skills from summary & experience/project descriptions
+        prose_sections: list[str] = []
+        if clean_summary:
+            prose_sections.append(clean_summary)
         for exp in payload.experiences:
             self.db.add(
                 CandidateExperience(
@@ -111,6 +126,34 @@ class CandidateService:
                     **exp.model_dump(),
                 )
             )
+            exp_text = f"{exp.title} {exp.description}".strip()
+            if exp_text:
+                prose_sections.append(exp_text)
+
+        for section_text in prose_sections:
+            extracted_prose, _ = extract_skills_from_entry(
+                section_text,
+                self.taxonomy,
+                requirement_type="candidate",
+                source="experience",
+                allow_unknown_concise=False,
+            )
+            for item in extracted_prose:
+                if item.canonical_name in seen_skills:
+                    continue
+                seen_skills.add(item.canonical_name)
+                self.db.add(
+                    CandidateSkill(
+                        candidate_id=cand.id,
+                        organization_id=organization_id,
+                        raw_name=item.raw_mention[:160],
+                        normalized_name=item.canonical_name[:160],
+                        taxonomy_id=item.taxonomy_id,
+                        proficiency="intermediate",
+                        years_experience=min(cand.years_experience, 5.0) if cand.years_experience > 0 else 1.0,
+                    )
+                )
+
         for edu in payload.education:
             self.db.add(
                 CandidateEducation(
@@ -204,21 +247,28 @@ class CandidateService:
             self.db.flush()
             seen: set[str] = set()
             for sk in payload.skills:
-                norm, tax_id = self.taxonomy.normalize_skill(sk.raw_name)
-                if norm in seen:
-                    continue
-                seen.add(norm)
-                cand.skills.append(
-                    CandidateSkill(
-                        candidate_id=cand.id,
-                        organization_id=organization_id,
-                        raw_name=sk.raw_name.strip(),
-                        normalized_name=norm,
-                        taxonomy_id=tax_id,
-                        proficiency=sk.proficiency,
-                        years_experience=sk.years_experience,
-                    )
+                extracted, _ = extract_skills_from_entry(
+                    sk.raw_name,
+                    self.taxonomy,
+                    requirement_type="candidate",
+                    source="explicit",
+                    allow_unknown_concise=True,
                 )
+                for item in extracted:
+                    if item.canonical_name in seen:
+                        continue
+                    seen.add(item.canonical_name)
+                    cand.skills.append(
+                        CandidateSkill(
+                            candidate_id=cand.id,
+                            organization_id=organization_id,
+                            raw_name=item.raw_mention[:160],
+                            normalized_name=item.canonical_name[:160],
+                            taxonomy_id=item.taxonomy_id,
+                            proficiency=sk.proficiency,
+                            years_experience=sk.years_experience,
+                        )
+                    )
 
         self.audit.record(
             organization_id=organization_id,
@@ -506,22 +556,48 @@ class JobService:
         self.db.add(job)
         self.db.flush()
 
-        seen: set[str] = set()
+        # Segment & canonicalize explicit requirements while keeping required vs. preferred distinct
+        # Required takes precedence over preferred if the same canonical skill appears in both.
+        req_rows: dict[str, tuple[str, str | None, str, float, float]] = {}
         for req in payload.requirements:
-            norm, tax_id = self.taxonomy.normalize_skill(req.raw_skill)
-            if norm in seen:
-                continue
-            seen.add(norm)
+            extracted, _ = extract_skills_from_entry(
+                req.raw_skill,
+                self.taxonomy,
+                requirement_type=req.requirement_type,
+                source="explicit",
+                allow_unknown_concise=True,
+            )
+            for item in extracted:
+                existing = req_rows.get(item.canonical_name)
+                if existing is None or (existing[2] == "preferred" and req.requirement_type == "required"):
+                    req_rows[item.canonical_name] = (
+                        item.raw_mention[:160],
+                        item.taxonomy_id,
+                        req.requirement_type,
+                        req.weight,
+                        req.min_years,
+                    )
+
+        # If no explicit requirements were supplied (or none resolved to skills), parse description/responsibilities
+        if not req_rows and (clean_desc or clean_resp):
+            parsed_jd = parse_job_description(clean_desc, clean_resp, self.taxonomy)
+            for item in parsed_jd.required_skills:
+                req_rows[item.canonical_name] = (item.raw_mention[:160], item.taxonomy_id, "required", 1.5, 0.0)
+            for item in parsed_jd.preferred_skills:
+                if item.canonical_name not in req_rows:
+                    req_rows[item.canonical_name] = (item.raw_mention[:160], item.taxonomy_id, "preferred", 0.8, 0.0)
+
+        for norm, (raw_m, tax_id, req_type, weight, min_yrs) in req_rows.items():
             self.db.add(
                 JobRequirement(
                     job_id=job.id,
                     organization_id=organization_id,
-                    raw_skill=req.raw_skill.strip(),
-                    normalized_skill=norm,
+                    raw_skill=raw_m,
+                    normalized_skill=norm[:160],
                     taxonomy_id=tax_id,
-                    requirement_type=req.requirement_type,
-                    weight=req.weight,
-                    min_years=req.min_years,
+                    requirement_type=req_type,
+                    weight=weight,
+                    min_years=min_yrs,
                 )
             )
 
@@ -531,7 +607,7 @@ class JobService:
             action="job.create",
             resource_type="job",
             resource_id=str(job.id),
-            metadata={"requirements_count": len(seen)},
+            metadata={"requirements_count": len(req_rows)},
         )
         self.db.commit()
         return self.get(organization_id, job.id)
@@ -605,22 +681,36 @@ class JobService:
             self.db.refresh(job)
             job.requirements.clear()
             self.db.flush()
-            seen: set[str] = set()
+            req_rows_upd: dict[str, tuple[str, str | None, str, float, float]] = {}
             for req in payload.requirements:
-                norm, tax_id = self.taxonomy.normalize_skill(req.raw_skill)
-                if norm in seen:
-                    continue
-                seen.add(norm)
+                extracted, _ = extract_skills_from_entry(
+                    req.raw_skill,
+                    self.taxonomy,
+                    requirement_type=req.requirement_type,
+                    source="explicit",
+                    allow_unknown_concise=True,
+                )
+                for item in extracted:
+                    existing = req_rows_upd.get(item.canonical_name)
+                    if existing is None or (existing[2] == "preferred" and req.requirement_type == "required"):
+                        req_rows_upd[item.canonical_name] = (
+                            item.raw_mention[:160],
+                            item.taxonomy_id,
+                            req.requirement_type,
+                            req.weight,
+                            req.min_years,
+                        )
+            for norm, (raw_m, tax_id, req_type, weight, min_yrs) in req_rows_upd.items():
                 job.requirements.append(
                     JobRequirement(
                         job_id=job.id,
                         organization_id=organization_id,
-                        raw_skill=req.raw_skill.strip(),
-                        normalized_skill=norm,
+                        raw_skill=raw_m,
+                        normalized_skill=norm[:160],
                         taxonomy_id=tax_id,
-                        requirement_type=req.requirement_type,
-                        weight=req.weight,
-                        min_years=req.min_years,
+                        requirement_type=req_type,
+                        weight=weight,
+                        min_years=min_yrs,
                     )
                 )
 

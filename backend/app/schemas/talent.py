@@ -36,7 +36,7 @@ class EducationOut(EducationIn):
 
 
 class CandidateSkillIn(BaseModel):
-    raw_name: str = Field(..., min_length=1, max_length=160)
+    raw_name: str = Field(..., min_length=1, max_length=2000)
     proficiency: str = Field(default="intermediate", pattern="^(beginner|intermediate|advanced|expert)$")
     years_experience: float = Field(default=1.0, ge=0.0, le=50.0)
 
@@ -118,7 +118,7 @@ class ResumeUploadResponse(BaseModel):
 
 
 class JobRequirementIn(BaseModel):
-    raw_skill: str = Field(..., min_length=1, max_length=160)
+    raw_skill: str = Field(..., min_length=1, max_length=2000)
     requirement_type: str = Field(default="required", pattern="^(required|preferred)$")
     weight: float = Field(default=1.0, gt=0.0, le=5.0)
     min_years: float = Field(default=0.0, ge=0.0, le=30.0)

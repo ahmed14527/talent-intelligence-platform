@@ -33,7 +33,13 @@ from backend.app.models import (
     Recommendation,
 )
 from backend.app.repositories.talent import CandidateRepository, JobRepository, MatchingRepository
+from ml.datasets.taxonomy import get_taxonomy
 from ml.inference.engine import CandidatePayload, InferenceEngine, JobPayload
+from ml.preprocessing.skill_extractor import (
+    extract_candidate_skills_from_sections,
+    normalize_skill_list,
+    parse_job_description,
+)
 
 
 def orm_candidate_to_payload(cand: Candidate) -> CandidatePayload:
@@ -43,10 +49,19 @@ def orm_candidate_to_payload(cand: Candidate) -> CandidatePayload:
     elif isinstance(cand.parsed_metadata_json, dict) and cand.parsed_metadata_json.get("detected_education"):
         edu_level = str(cand.parsed_metadata_json["detected_education"]).lower()
 
+    taxonomy = get_taxonomy()
+    extracted = extract_candidate_skills_from_sections(
+        explicit_skills=[sk.normalized_name or sk.raw_name for sk in cand.skills],
+        summary=cand.summary or "",
+        raw_resume_text=cand.raw_resume_text or "",
+        experience_texts=[f"{exp.title} {exp.description}" for exp in cand.experiences],
+        taxonomy=taxonomy,
+    )
+
     return CandidatePayload(
         candidate_id=str(cand.id),
         current_role=cand.current_role or cand.headline or "",
-        skills=[sk.normalized_name for sk in cand.skills],
+        skills=[sk.canonical_name for sk in extracted],
         years_experience=float(cand.years_experience),
         education_level=edu_level,
         summary=cand.summary or "",
@@ -56,8 +71,20 @@ def orm_candidate_to_payload(cand: Candidate) -> CandidatePayload:
 
 
 def orm_job_to_payload(job: Job) -> JobPayload:
-    req = [r.normalized_skill for r in job.requirements if r.requirement_type == "required"]
-    pref = [r.normalized_skill for r in job.requirements if r.requirement_type == "preferred"]
+    taxonomy = get_taxonomy()
+    raw_req = [r.normalized_skill or r.raw_skill for r in job.requirements if r.requirement_type == "required"]
+    raw_pref = [r.normalized_skill or r.raw_skill for r in job.requirements if r.requirement_type == "preferred"]
+
+    req = normalize_skill_list(raw_req, taxonomy)
+    req_set = set(req)
+    pref = [s for s in normalize_skill_list(raw_pref, taxonomy) if s not in req_set]
+
+    # Backward-compatible recovery for jobs with empty/unparsed requirements but descriptive JD text
+    if not req and not pref and (job.description or job.responsibilities):
+        parsed_jd = parse_job_description(job.description or "", job.responsibilities or "", taxonomy)
+        req = [sk.canonical_name for sk in parsed_jd.required_skills]
+        pref = [sk.canonical_name for sk in parsed_jd.preferred_skills]
+
     return JobPayload(
         job_id=str(job.id),
         title=job.title,
