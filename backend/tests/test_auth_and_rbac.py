@@ -71,18 +71,22 @@ def test_rbac_enforcement_for_viewer_and_recruiter(client: TestClient) -> None:
         org_name="Org One",
     )
 
-    # Owner adds a Viewer member
-    add_v = client.post(
-        "/api/v1/organizations/members",
-        json={
-            "email": "viewer@org1.ai",
-            "full_name": "Vic Viewer",
-            "password": "ViewerPassword!123",
-            "role": "viewer",
-        },
+    # Owner invites a Viewer member via consent-based invitation flow (F-02)
+    inv_v = client.post(
+        "/api/v1/organizations/invitations",
+        json={"email": "viewer@org1.ai", "role": "viewer"},
         headers=auth_headers(owner["access_token"]),
     )
-    assert add_v.status_code == 201
+    assert inv_v.status_code == 201
+    reg_v = client.post(
+        "/api/v1/organizations/invitations/register",
+        json={
+            "token": inv_v.json()["invitation_token"],
+            "full_name": "Vic Viewer",
+            "password": "ViewerPassword!123",
+        },
+    )
+    assert reg_v.status_code == 201
 
     viewer_login = client.post(
         "/api/v1/auth/login",
