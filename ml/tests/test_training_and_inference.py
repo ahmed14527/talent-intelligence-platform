@@ -29,12 +29,12 @@ def test_end_to_end_train_checkpoint_recovery_registry_and_inference(tmp_path: P
         "candidates_per_job": 10,
     }
 
-    # 1. Train Model A (Matching) for 2 epochs
+    # 1. Train Model A (Matching) for 2 epochs (synthetic -> experimental, never production)
     match_cfg: dict[str, Any] = {
         "model_type": "matching",
         "version": "v1",
-        "stage": "staging",
-        "promote_to_production": True,
+        "stage": "experimental",
+        "promote_to_production": False,
         "seed": 19,
         "registry_dir": str(registry_dir),
         "data": base_data_cfg,
@@ -52,24 +52,39 @@ def test_end_to_end_train_checkpoint_recovery_registry_and_inference(tmp_path: P
         "mlflow": {"enabled": False},
     }
     rec_m1 = train_matching_model(match_cfg)
-    assert rec_m1.stage == "production"
+    assert rec_m1.stage == "experimental"
     assert rec_m1.data_origin == "synthetic"
+    assert rec_m1.leakage_checks_passed is True
     assert "roc_auc" in rec_m1.metrics["test"]
 
-    # Production overwrite must be blocked
+    # Fail-closed F-03 gate: synthetic model cannot be promoted to production
     with pytest.raises(RegistryError):
-        train_matching_model({**match_cfg, "allow_overwrite_non_prod": True})
+        ModelRegistry(registry_dir).promote_to_production("matching", "v1", approver_id="ops-1")
+
+    # Existing immutable version overwrite must be blocked by default
+    with pytest.raises(RegistryError):
+        train_matching_model(match_cfg)
 
     # Checkpoint recovery into v2
     ckpt_v1 = Path(rec_m1.artifact_dir) / rec_m1.checkpoint_file
-    rec_m2 = train_matching_model({**match_cfg, "version": "v2", "promote_to_production": False, "training": {**match_cfg["training"], "epochs": 3}}, resume_checkpoint=ckpt_v1)
+    rec_m2 = train_matching_model(
+        {
+            **match_cfg,
+            "version": "v2",
+            "stage": "experimental",
+            "promote_to_production": False,
+            "training": {**match_cfg["training"], "epochs": 3},
+        },
+        resume_checkpoint=ckpt_v1,
+    )
     assert rec_m2.version == "v2"
 
     # 2. Train Model B (Ranking)
     rank_cfg = {
         "model_type": "ranking",
         "version": "v1",
-        "promote_to_production": True,
+        "stage": "experimental",
+        "promote_to_production": False,
         "seed": 19,
         "registry_dir": str(registry_dir),
         "data": base_data_cfg,
@@ -84,7 +99,8 @@ def test_end_to_end_train_checkpoint_recovery_registry_and_inference(tmp_path: P
     sg_cfg = {
         "model_type": "skill_gap",
         "version": "v1",
-        "promote_to_production": True,
+        "stage": "experimental",
+        "promote_to_production": False,
         "seed": 19,
         "registry_dir": str(registry_dir),
         "data": base_data_cfg,
@@ -98,7 +114,8 @@ def test_end_to_end_train_checkpoint_recovery_registry_and_inference(tmp_path: P
     cp_cfg = {
         "model_type": "career_path",
         "version": "v1",
-        "promote_to_production": True,
+        "stage": "experimental",
+        "promote_to_production": False,
         "seed": 19,
         "registry_dir": str(registry_dir),
         "data": base_data_cfg,

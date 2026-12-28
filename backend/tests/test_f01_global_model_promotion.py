@@ -47,7 +47,8 @@ def isolated_f01_env(tmp_path: Path, trained_registry_dir: Path):
     shutil.copytree(trained_registry_dir, reg_copy)
     registry = ModelRegistry(reg_copy)
 
-    # Register a staging v2 matching model so promotion transitions are observable
+    # Register a validated non-synthetic staging v2 matching model so F-01 authorization
+    # and F-03 production governance transitions can both be verified cleanly.
     v1_rec = registry.get_version("matching", "v1")
     assert v1_rec is not None
     staging_src = tmp_path / "staging_v2_src"
@@ -57,13 +58,25 @@ def isolated_f01_env(tmp_path: Path, trained_registry_dir: Path):
         version="v2",
         source_artifact_dir=staging_src,
         checkpoint_filename=v1_rec.checkpoint_file,
-        dataset_version=v1_rec.dataset_version,
-        data_origin=v1_rec.data_origin,
+        dataset_version="real-eval-2026-01",
+        data_origin="consented_real_world",
         git_revision=v1_rec.git_revision,
         seed=v1_rec.seed,
         config=v1_rec.config,
         metrics=v1_rec.metrics,
         stage="staging",
+        split_strategy="candidate_disjoint",
+        split_manifest_sha256="a" * 64,
+        tokenizer_checksum_sha256=v1_rec.tokenizer_checksum_sha256,
+        leakage_checks_passed=True,
+        governance={
+            "real_data_verified": True,
+            "leakage_verified": True,
+            "evaluation_verified": True,
+            "feature_contract_compatible": True,
+            "fairness_reviewed": True,
+            "documentation_complete": True,
+        },
     )
 
     db_file = tmp_path / "f01_test.db"
@@ -196,7 +209,7 @@ def test_f01_role_matrix_and_zero_registry_mutation(isolated_f01_env) -> None:
 
     # 9. Verify ZERO registry mutation occurred after all unauthorized attempts
     assert registry.index_path.read_text(encoding="utf-8") == index_before
-    assert registry.get_version("matching", "v1").stage == "production"  # type: ignore[union-attr]
+    assert registry.get_version("matching", "v1").stage == "experimental"  # type: ignore[union-attr]
     assert registry.get_version("matching", "v2").stage == "staging"  # type: ignore[union-attr]
 
     # 10. Verify denial audit events were recorded
@@ -247,6 +260,16 @@ def test_f01_role_matrix_and_zero_registry_mutation(isolated_f01_env) -> None:
     assert me_after["is_platform_admin"] is True
     assert "platform:model:promote" in me_after["platform_permissions"]
 
+    # Even an authorized platform admin CANNOT promote synthetic-only v1 to production (F-03 gate)
+    blocked_synthetic = client.post(
+        "/api/v1/ml/models/promote",
+        json={"model_name": "matching", "version": "v1"},
+        headers=auth_headers(owner_a["access_token"]),
+    )
+    assert blocked_synthetic.status_code == 422
+    assert registry.get_version("matching", "v1").stage == "experimental"  # type: ignore[union-attr]
+
+    # Authorized platform admin CAN promote fully validated non-synthetic v2
     promoted = client.post(
         "/api/v1/ml/models/promote",
         json={"model_name": "matching", "version": "v2"},
@@ -255,7 +278,7 @@ def test_f01_role_matrix_and_zero_registry_mutation(isolated_f01_env) -> None:
     assert promoted.status_code == 200, promoted.text
     assert promoted.json()["stage"] == "production"
     assert registry.get_version("matching", "v2").stage == "production"  # type: ignore[union-attr]
-    assert registry.get_version("matching", "v1").stage == "archived"  # type: ignore[union-attr]
+    assert registry.get_version("matching", "v1").stage == "experimental"  # type: ignore[union-attr]
 
     # Verify promotion audit event contains required context and NO internal filesystem paths
     db = get_session_factory()()
@@ -264,7 +287,7 @@ def test_f01_role_matrix_and_zero_registry_mutation(isolated_f01_env) -> None:
         assert promo_evt is not None
         meta = promo_evt.metadata_json
         assert meta["model_name"] == "matching"
-        assert meta["previous_version"] == "v1"
+        assert meta["previous_version"] is None
         assert meta["requested_version"] == "v2"
         assert meta["result"] == "promoted"
         assert meta["platform_authorization_context"] == "platform_admin"

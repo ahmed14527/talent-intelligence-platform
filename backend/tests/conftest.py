@@ -39,7 +39,8 @@ def trained_registry_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
         {
             "model_type": "matching",
             "version": "v1",
-            "promote_to_production": True,
+            "stage": "experimental",
+            "promote_to_production": False,
             "seed": 7,
             "registry_dir": str(registry_dir),
             "data": data_cfg,
@@ -60,7 +61,8 @@ def trained_registry_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
         {
             "model_type": "ranking",
             "version": "v1",
-            "promote_to_production": True,
+            "stage": "experimental",
+            "promote_to_production": False,
             "seed": 7,
             "registry_dir": str(registry_dir),
             "data": data_cfg,
@@ -73,7 +75,8 @@ def trained_registry_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
         {
             "model_type": "skill_gap",
             "version": "v1",
-            "promote_to_production": True,
+            "stage": "experimental",
+            "promote_to_production": False,
             "seed": 7,
             "registry_dir": str(registry_dir),
             "data": data_cfg,
@@ -86,7 +89,8 @@ def trained_registry_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
         {
             "model_type": "career_path",
             "version": "v1",
-            "promote_to_production": True,
+            "stage": "experimental",
+            "promote_to_production": False,
             "seed": 7,
             "registry_dir": str(registry_dir),
             "data": data_cfg,

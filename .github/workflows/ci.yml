@@ -23,7 +23,11 @@ jobs:
         run: ruff check backend ml scripts
       - name: Type-check with Mypy
         run: mypy backend/app ml
+      - name: ML Data Integrity & Governance Gate (F-03)
+        run: pytest ml/tests/test_f03_data_integrity_and_governance.py ml/tests/test_pipeline_and_metrics.py -v
       - name: Run ML and Backend Pytest Suite
+        env:
+          CELERY_TASK_ALWAYS_EAGER: "true"
         run: pytest ml/tests backend/tests -v --cov=backend/app --cov=ml --cov-report=term-missing
       - name: Verify Alembic Migrations
         env:
