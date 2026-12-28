@@ -27,6 +27,11 @@ import numpy as np
 import torch
 
 from ml.datasets.taxonomy import TalentTaxonomy, get_taxonomy
+from ml.features.ranking_contract import (
+    RANKING_FEATURE_CONTRACT_VERSION,
+    extract_canonical_ranking_features,
+    validate_ranking_feature_matrix,
+)
 from ml.models.career_path import CareerPathConfig, CareerPathRecommenderNet
 from ml.models.matching import DualEncoderMatchingModel, MatchingModelConfig
 from ml.models.ranking import RANKING_FEATURE_NAMES, CandidateRankerNet, RankingModelConfig
@@ -38,7 +43,6 @@ from ml.training.utils import (
     DEGREE_TO_IDX,
     build_candidate_struct_vector,
     build_job_struct_vector,
-    compute_pair_ranking_features,
     resolve_device,
 )
 
@@ -221,6 +225,9 @@ class InferenceEngine:
                 tokenizer=tokenizer,
                 extra={
                     "reference_scores": payload.get("reference_scores", []),
+                    "feature_contract_version": payload.get("feature_contract_version"),
+                    "feature_contract_sha256": payload.get("feature_contract_sha256"),
+                    "upstream_matching_version": payload.get("upstream_matching_version"),
                 },
             )
             self._warmup(artifact)
@@ -491,7 +498,49 @@ class InferenceEngine:
 
             cand_embs = self._encode_candidates(candidates, artifact)
             job_emb = self._encode_job(job, artifact)
-            sims = np.matmul(cand_embs, job_emb)
+            sims = np.matmul(cand_embs, job_emb).astype(np.float32)
+
+            # Stage 2: Cross-Attention Reranking when active on loaded model (F-12)
+            cross_reranked = False
+            if model.cross_attention is not None and artifact.tokenizer is not None:
+                top_k = min(len(candidates), self.max_batch_size)
+                top_indices = np.argsort(-sims)[:top_k].tolist()
+                j_txt = format_job_text(
+                    title=job.title,
+                    required_skills=job.required_skills,
+                    preferred_skills=job.preferred_skills,
+                    min_experience_years=job.min_experience_years,
+                    education_requirement=job.education_requirement,
+                    description=job.description,
+                    responsibilities=job.responsibilities,
+                )
+                c_txts = [
+                    format_candidate_text(
+                        current_role=candidates[i].current_role,
+                        skills=candidates[i].skills,
+                        years_experience=candidates[i].years_experience,
+                        education=candidates[i].education_level,
+                        summary=candidates[i].summary,
+                        certifications=candidates[i].certifications,
+                        job_history=candidates[i].job_history,
+                    )
+                    for i in top_indices
+                ]
+                max_len = model.config.max_length
+                c_ids, c_mask = artifact.tokenizer.encode_batch(c_txts, max_length=max_len)
+                j_ids, j_mask = artifact.tokenizer.encode_batch([j_txt] * len(top_indices), max_length=max_len)
+                with torch.inference_mode():
+                    c_ids_t = torch.tensor(c_ids, dtype=torch.long, device=self.device)
+                    c_mask_t = torch.tensor(c_mask, dtype=torch.long, device=self.device)
+                    j_ids_t = torch.tensor(j_ids, dtype=torch.long, device=self.device)
+                    j_mask_t = torch.tensor(j_mask, dtype=torch.long, device=self.device)
+                    with torch.amp.autocast(device_type=self.device.type, enabled=self.use_amp):
+                        _, c_tokens = model.text_encoder(c_ids_t, c_mask_t)
+                        _, j_tokens = model.text_encoder(j_ids_t, j_mask_t)
+                        cross_scores = model.cross_attention(c_tokens, c_mask_t, j_tokens, j_mask_t).cpu().numpy()
+                for local_pos, cand_idx in enumerate(top_indices):
+                    sims[cand_idx] = float(0.7 * sims[cand_idx] + 0.3 * float(cross_scores[local_pos]))
+                cross_reranked = True
 
             with torch.inference_mode():
                 sim_t = torch.tensor(sims, dtype=torch.float32, device=self.device)
@@ -511,6 +560,9 @@ class InferenceEngine:
                         "data_origin": artifact.record.data_origin,
                         "similarity_score": round(sim_val, 4),
                         "calibrated_confidence": round(conf_val, 4),
+                        "raw_similarity_score": sim_val,
+                        "raw_calibrated_confidence": conf_val,
+                        "cross_attention_reranked": cross_reranked,
                         "calibration_target": "binary_semantic_match_validation_split",
                         "explanation": self._build_explanation(cand, job, sim_val, conf_val),
                         "latency_ms": round(per_item_ms, 3),
@@ -519,6 +571,7 @@ class InferenceEngine:
             return {
                 "model_version": artifact.record.version,
                 "device": str(self.device),
+                "cross_attention_reranked": cross_reranked,
                 "total_latency_ms": round(elapsed_ms, 3),
                 "results": items,
             }
@@ -538,12 +591,13 @@ class InferenceEngine:
 
         def _execute() -> dict[str, Any]:
             t0 = time.perf_counter()
-            match_out = self.batch_match(candidates, job, model_version=matching_version)
-            match_by_cid = {r["candidate_id"]: r for r in match_out["results"]}
-
             rank_art = self._get_or_load("ranking", ranking_version)
             rank_model = rank_art.model
             assert isinstance(rank_model, CandidateRankerNet)
+
+            effective_match_ver = matching_version or rank_art.extra.get("upstream_matching_version")
+            match_out = self.batch_match(candidates, job, model_version=effective_match_ver)
+            match_by_cid = {r["candidate_id"]: r for r in match_out["results"]}
 
             job_cat = job.role_category or self._infer_role_category(
                 job.title, job.required_skills + job.preferred_skills
@@ -556,7 +610,7 @@ class InferenceEngine:
                     cand.current_role, cand.skills
                 )
                 feats_list.append(
-                    compute_pair_ranking_features(
+                    extract_canonical_ranking_features(
                         candidate_skills=cand.skills,
                         candidate_years=cand.years_experience,
                         candidate_education=cand.education_level,
@@ -566,13 +620,21 @@ class InferenceEngine:
                         job_min_years=job.min_experience_years,
                         job_education=job.education_requirement,
                         job_role_category=job_cat,
-                        semantic_similarity=m_res["similarity_score"],
-                        calibrated_confidence=m_res["calibrated_confidence"],
+                        semantic_similarity=float(m_res.get("raw_similarity_score", m_res["similarity_score"])),
+                        calibrated_confidence=float(
+                            m_res.get("raw_calibrated_confidence", m_res["calibrated_confidence"])
+                        ),
                         taxonomy=self.taxonomy,
                     )
                 )
 
-            feat_t = torch.tensor(feats_list, dtype=torch.float32, device=self.device)
+            feat_np = np.asarray(feats_list, dtype=np.float32)
+            validate_ranking_feature_matrix(
+                feat_np,
+                expected_contract_version=rank_art.extra.get("feature_contract_version"),
+                expected_schema_sha256=rank_art.extra.get("feature_contract_sha256"),
+            )
+            feat_t = torch.from_numpy(feat_np).to(self.device)
             with torch.inference_mode():
                 scores = rank_model(feat_t).cpu().numpy()
             contribs = rank_model.feature_contributions(feat_t).cpu().numpy()
@@ -602,6 +664,8 @@ class InferenceEngine:
                 "job_id": job.job_id,
                 "model_version": rank_art.record.version,
                 "matching_model_version": match_out["model_version"],
+                "feature_contract_version": rank_art.extra.get("feature_contract_version")
+                or RANKING_FEATURE_CONTRACT_VERSION,
                 "ranking_mode": rank_model.config.ranking_mode,
                 "device": str(self.device),
                 "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),

@@ -323,9 +323,10 @@ class InfoNCELoss(nn.Module):
         job_emb: torch.Tensor,
         labels: torch.Tensor,
         temperature: torch.Tensor,
+        pair_similarity: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
-        # Pairwise cosine similarity for all pairs in the batch
-        pair_sim = torch.sum(cand_emb * job_emb, dim=-1)
+        # Supervise combined similarity (including CrossAttentionMatcher when enabled, F-12)
+        pair_sim = pair_similarity if pair_similarity is not None else torch.sum(cand_emb * job_emb, dim=-1)
         bce_loss = F.binary_cross_entropy_with_logits(pair_sim / temperature, labels.float())
 
         pos_mask = labels > 0.5

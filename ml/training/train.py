@@ -47,6 +47,11 @@ from ml.evaluation.metrics import (
     evaluate_multilabel_predictions,
     evaluate_ranking_groups,
 )
+from ml.features.ranking_contract import (
+    extract_canonical_ranking_features,
+    get_ranking_feature_contract_metadata,
+    validate_ranking_feature_matrix,
+)
 from ml.models.career_path import CareerPathConfig, CareerPathRecommenderNet
 from ml.models.matching import DualEncoderMatchingModel, InfoNCELoss, MatchingModelConfig
 from ml.models.ranking import (
@@ -65,7 +70,6 @@ from ml.training.utils import (
     build_candidate_struct_vector,
     build_job_struct_vector,
     compute_config_hash,
-    compute_pair_ranking_features,
     get_git_revision,
     resolve_device,
     set_deterministic_seed,
@@ -486,6 +490,7 @@ def train_matching_model(
                         out["job_embedding"],
                         batch["label"].to(device),
                         model.temperature,
+                        pair_similarity=out["similarity_score"],
                     )
                     loss = loss_dict["loss"] / grad_accum
 
@@ -617,7 +622,7 @@ def train_matching_model(
             gov = _default_governance_metadata(
                 bundle=bundle,
                 split_manifest=split_manifest,
-                feature_contract_compatible=not m_cfg.use_cross_attention,
+                feature_contract_compatible=True,
                 notes=[
                     "Synthetic benchmark training only; real-world hiring performance is UNVALIDATED."
                     if bundle.metadata.data_origin == "synthetic"
@@ -651,27 +656,221 @@ def train_matching_model(
 
 
 # ---------------------------------------------------------------------------
-# MODEL B: Candidate Learning-to-Rank Trainer (+ Classical Baseline)
+# MODEL B: Candidate Learning-to-Rank Trainer (+ OOF Model A Features, F-08)
 # ---------------------------------------------------------------------------
+def _score_pairs_with_matching_model(
+    model: DualEncoderMatchingModel,
+    tokenizer: TalentTokenizer,
+    records: list[dict[str, Any]],
+    taxonomy: TalentTaxonomy,
+    device: torch.device,
+) -> dict[tuple[str, str], tuple[float, float]]:
+    if not records:
+        return {}
+    ds = MatchingPairDataset(records, tokenizer, taxonomy, model.config.max_length)
+    loader = DataLoader(ds, batch_size=64, shuffle=False)
+    model.eval()
+    scores_map: dict[tuple[str, str], tuple[float, float]] = {}
+    offset = 0
+    with torch.inference_mode():
+        for batch in loader:
+            out = model(
+                batch["cand_input_ids"].to(device),
+                batch["cand_attention_mask"].to(device),
+                batch["cand_struct"].to(device),
+                batch["job_input_ids"].to(device),
+                batch["job_attention_mask"].to(device),
+                batch["job_struct"].to(device),
+            )
+            sims = out["similarity_score"].cpu().numpy()
+            confs = out["calibrated_confidence"].cpu().numpy()
+            bsz = len(sims)
+            for i in range(bsz):
+                rec = records[offset + i]
+                scores_map[(rec["candidate_id"], rec["job_id"])] = (float(sims[i]), float(confs[i]))
+            offset += bsz
+    return scores_map
+
+
+def _compute_model_a_oof_and_eval_scores(
+    bundle: DatasetBundle,
+    taxonomy: TalentTaxonomy,
+    *,
+    registry_dir: Path | str,
+    upstream_matching_version: str | None,
+    oof_folds: int,
+    oof_epochs: int,
+    seed: int,
+    device: torch.device,
+) -> tuple[dict[tuple[str, str], tuple[float, float]], str]:
+    """Generate leakage-free Model A (similarity, calibrated_confidence) features for Model B (F-08).
+
+    - `train` pairs: K-fold candidate-disjoint Out-of-Fold (OOF) Model A predictions so no training
+      pair is scored by a Model A that trained on that candidate.
+    - `val` and `test` pairs: Scored by the exact registered upstream Model A checkpoint + tokenizer,
+      guaranteeing numerical parity with online serving (`InferenceEngine.rank_candidates`).
+    """
+    registry = ModelRegistry(registry_dir)
+    match_rec = registry.get_version("matching", upstream_matching_version)
+    if match_rec is None:
+        raise RuntimeError(
+            f"Upstream matching model '{upstream_matching_version or 'active'}' not found in "
+            f"{registry_dir}. Train Model A before training Model B with use_model_a_oof=True."
+        )
+    ckpt_path = registry.verify_artifact_integrity(match_rec, check_manifest=False)
+    payload = torch.load(ckpt_path, map_location=device, weights_only=False)
+    base_cfg = MatchingModelConfig(**payload["model_config"])
+    upstream_model = DualEncoderMatchingModel(base_cfg).to(device)
+    upstream_model.load_state_dict(payload["model_state_dict"])
+    upstream_model.eval()
+    upstream_tok = TalentTokenizer.load(
+        Path(match_rec.artifact_dir) / "tokenizer.json",
+        max_length=base_cfg.max_length,
+        expected_sha256=match_rec.tokenizer_checksum_sha256,
+    )
+
+    splits, _ = _prepare_matching_records(bundle, taxonomy)
+    pair_scores: dict[tuple[str, str], tuple[float, float]] = {}
+
+    # 1. Exact upstream checkpoint scores for val & test (matches online serving identically)
+    pair_scores.update(
+        _score_pairs_with_matching_model(upstream_model, upstream_tok, splits["val"], taxonomy, device)
+    )
+    pair_scores.update(
+        _score_pairs_with_matching_model(upstream_model, upstream_tok, splits["test"], taxonomy, device)
+    )
+
+    # 2. Candidate-disjoint K-fold Out-of-Fold predictions for train split
+    train_records = splits["train"]
+    train_cands = sorted({r["candidate_id"] for r in train_records})
+    rng = np.random.default_rng(seed)
+    shuffled_cands = list(train_cands)
+    rng.shuffle(shuffled_cands)
+    k_folds = max(2, min(int(oof_folds), len(shuffled_cands)))
+    cand_to_fold = {cid: idx % k_folds for idx, cid in enumerate(shuffled_cands)}
+
+    for fold_idx in range(k_folds):
+        fold_val = [r for r in train_records if cand_to_fold[r["candidate_id"]] == fold_idx]
+        fold_tr_all = [r for r in train_records if cand_to_fold[r["candidate_id"]] != fold_idx]
+        if not fold_val or not fold_tr_all:
+            continue
+
+        # Hold out 15% of fold_tr_all candidates strictly for fold calibration (no fold_val leakage!)
+        fold_tr_cands = sorted({r["candidate_id"] for r in fold_tr_all})
+        cal_cut = max(1, int(0.15 * len(fold_tr_cands)))
+        cal_cands = set(fold_tr_cands[:cal_cut])
+        fold_tr = [r for r in fold_tr_all if r["candidate_id"] not in cal_cands] or fold_tr_all
+        fold_cal = [r for r in fold_tr_all if r["candidate_id"] in cal_cands] or fold_tr_all
+
+        fold_texts = sorted({r["cand_text"] for r in fold_tr} | {r["job_text"] for r in fold_tr})
+        fold_tok = TalentTokenizer.train_from_texts(
+            fold_texts,
+            vocab_size=min(base_cfg.vocab_size, 1024),
+            max_length=base_cfg.max_length,
+            corpus_split="train_only",
+            seed=seed + fold_idx,
+        )
+        fold_cfg = MatchingModelConfig(
+            **{
+                **base_cfg.to_dict(),
+                "vocab_size": fold_tok.vocab_size,
+                "d_model": min(base_cfg.d_model, 64),
+                "dim_feedforward": min(base_cfg.dim_feedforward, 128),
+                "num_layers": 1,
+                "embedding_dim": min(base_cfg.embedding_dim, 64),
+            }
+        )
+        set_deterministic_seed(seed + 100 + fold_idx)
+        fold_model = DualEncoderMatchingModel(fold_cfg).to(device)
+        fold_crit = InfoNCELoss(
+            hard_negative_weight=fold_cfg.hard_negative_weight,
+            hard_negative_top_k=fold_cfg.hard_negative_top_k,
+        )
+        fold_opt = torch.optim.AdamW(fold_model.parameters(), lr=2.5e-3, weight_decay=1e-2)
+        fold_ds = MatchingPairDataset(fold_tr, fold_tok, taxonomy, fold_cfg.max_length)
+        fold_loader = DataLoader(fold_ds, batch_size=32, shuffle=True)
+
+        for _ in range(max(1, int(oof_epochs))):
+            fold_model.train()
+            for batch in fold_loader:
+                fold_opt.zero_grad(set_to_none=True)
+                out = fold_model(
+                    batch["cand_input_ids"].to(device),
+                    batch["cand_attention_mask"].to(device),
+                    batch["cand_struct"].to(device),
+                    batch["job_input_ids"].to(device),
+                    batch["job_attention_mask"].to(device),
+                    batch["job_struct"].to(device),
+                )
+                loss = fold_crit(
+                    out["candidate_embedding"],
+                    out["job_embedding"],
+                    batch["label"].to(device),
+                    fold_model.temperature,
+                    pair_similarity=out["similarity_score"],
+                )["loss"]
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(fold_model.parameters(), 1.0)
+                fold_opt.step()
+
+        # Fit fold Platt calibration strictly on fold_cal (never fold_val)
+        cal_ds = MatchingPairDataset(fold_cal, fold_tok, taxonomy, fold_cfg.max_length)
+        cal_loader = DataLoader(cal_ds, batch_size=64, shuffle=False)
+        cal_sims, cal_labels = [], []
+        fold_model.eval()
+        with torch.inference_mode():
+            for batch in cal_loader:
+                out = fold_model(
+                    batch["cand_input_ids"].to(device),
+                    batch["cand_attention_mask"].to(device),
+                    batch["cand_struct"].to(device),
+                    batch["job_input_ids"].to(device),
+                    batch["job_attention_mask"].to(device),
+                    batch["job_struct"].to(device),
+                )
+                cal_sims.append(out["similarity_score"].cpu())
+                cal_labels.append(batch["label"])
+        fold_model.calibration.fit_validation(
+            torch.cat(cal_sims).to(device), torch.cat(cal_labels).to(device)
+        )
+
+        # Predict strictly out-of-fold on fold_val
+        pair_scores.update(
+            _score_pairs_with_matching_model(fold_model, fold_tok, fold_val, taxonomy, device)
+        )
+
+    return pair_scores, match_rec.version
+
+
 def _build_ranking_groups(
-    bundle: DatasetBundle, taxonomy: TalentTaxonomy
+    bundle: DatasetBundle,
+    taxonomy: TalentTaxonomy,
+    *,
+    pair_matching_scores: dict[tuple[str, str], tuple[float, float]] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     cands = {row["candidate_id"]: row for row in bundle.candidates.to_dict(orient="records")}
     jobs = {row["job_id"]: row for row in bundle.jobs.to_dict(orient="records")}
 
     grouped: dict[str, dict[str, list[dict[str, Any]]]] = {"train": {}, "val": {}, "test": {}}
     for row in bundle.pairs.to_dict(orient="records"):
-        c = cands[row["candidate_id"]]
-        j = jobs[row["job_id"]]
+        cid = row["candidate_id"]
+        jid = row["job_id"]
+        c = cands[cid]
+        j = jobs[jid]
         c_skills = json.loads(c["skills"])
         j_req = json.loads(j["required_skills"])
         j_pref = json.loads(j["preferred_skills"])
-        # NOTE (Audit F-08, out of scope here): Training uses deterministic skill-cosine proxy;
-        # online serving feeds Model A similarity & confidence -> feature_contract_compatible=False.
-        c_vec = np.array(taxonomy.encode_skills_multihot(c_skills), dtype=np.float32)
-        j_vec = np.array(taxonomy.encode_skills_multihot(j_req + j_pref), dtype=np.float32)
-        sim_proxy = float(np.dot(c_vec, j_vec) / (np.linalg.norm(c_vec) * np.linalg.norm(j_vec) + 1e-8))
-        feats = compute_pair_ranking_features(
+
+        if pair_matching_scores is not None and (cid, jid) in pair_matching_scores:
+            sim_val, conf_val = pair_matching_scores[(cid, jid)]
+        else:
+            # Legacy proxy fallback (used only when explicitly requested without Model A)
+            c_vec = np.array(taxonomy.encode_skills_multihot(c_skills), dtype=np.float32)
+            j_vec = np.array(taxonomy.encode_skills_multihot(j_req + j_pref), dtype=np.float32)
+            sim_val = float(np.dot(c_vec, j_vec) / (np.linalg.norm(c_vec) * np.linalg.norm(j_vec) + 1e-8))
+            conf_val = 0.5 * (sim_val + 1.0)
+
+        feats = extract_canonical_ranking_features(
             candidate_skills=c_skills,
             candidate_years=float(c["years_experience"]),
             candidate_education=c["education_level"],
@@ -681,13 +880,13 @@ def _build_ranking_groups(
             job_min_years=float(j["min_experience_years"]),
             job_education=j["education_requirement"],
             job_role_category=j["role_category"],
-            semantic_similarity=sim_proxy,
-            calibrated_confidence=0.5 * (sim_proxy + 1.0),
+            semantic_similarity=sim_val,
+            calibrated_confidence=conf_val,
             taxonomy=taxonomy,
         )
-        grouped[row["split"]].setdefault(row["job_id"], []).append(
+        grouped[row["split"]].setdefault(jid, []).append(
             {
-                "candidate_id": row["candidate_id"],
+                "candidate_id": cid,
                 "features": feats,
                 "grade": int(row["relevance_grade"]),
             }
@@ -754,7 +953,36 @@ def train_ranking_model(cfg: dict[str, Any]) -> RegisteredModelRecord:
     device = resolve_device(cfg["training"].get("device", "auto"))
     taxonomy = get_taxonomy()
     bundle, split_manifest = _ensure_dataset_with_split(cfg)
-    groups = _build_ranking_groups(bundle, taxonomy)
+
+    registry_dir = cfg.get("registry_dir", "./models_store")
+    use_model_a_oof = bool(cfg["model"].get("use_model_a_oof", False))
+    upstream_matching_version: str | None = cfg["model"].get("upstream_matching_version")
+    pair_matching_scores: dict[tuple[str, str], tuple[float, float]] | None = None
+    resolved_matching_ver: str | None = None
+
+    if use_model_a_oof:
+        pair_matching_scores, resolved_matching_ver = _compute_model_a_oof_and_eval_scores(
+            bundle,
+            taxonomy,
+            registry_dir=registry_dir,
+            upstream_matching_version=upstream_matching_version,
+            oof_folds=int(cfg["model"].get("oof_folds", 3)),
+            oof_epochs=int(cfg["model"].get("oof_epochs", 4)),
+            seed=seed,
+            device=device,
+        )
+
+    contract_meta = get_ranking_feature_contract_metadata(
+        upstream_matching_version=resolved_matching_ver
+    )
+    groups = _build_ranking_groups(bundle, taxonomy, pair_matching_scores=pair_matching_scores)
+    for sp_groups in groups.values():
+        if sp_groups:
+            validate_ranking_feature_matrix(
+                np.vstack([g["features"] for g in sp_groups]),
+                expected_contract_version=contract_meta["contract_version"],
+                expected_schema_sha256=contract_meta["schema_sha256"],
+            )
 
     val_eval_groups, val_group_audit = _filter_evaluable_groups(groups["val"])
     test_eval_groups, test_group_audit = _filter_evaluable_groups(groups["test"])
@@ -883,6 +1111,10 @@ def train_ranking_model(cfg: dict[str, Any]) -> RegisteredModelRecord:
             "split_fingerprint_sha256": split_manifest.split_fingerprint_sha256,
             "data_origin": bundle.metadata.data_origin,
             "ranking_mode": r_mode,
+            "feature_contract_version": contract_meta["contract_version"],
+            "feature_contract_sha256": contract_meta["schema_sha256"],
+            "upstream_matching_version": resolved_matching_ver,
+            "use_model_a_oof": use_model_a_oof,
             "val": val_final,
             "test": test_final,
             "classical_gbdt_baseline_test": baseline_metrics,
@@ -891,8 +1123,9 @@ def train_ranking_model(cfg: dict[str, Any]) -> RegisteredModelRecord:
             "epochs_ran": len(history),
             "best_epoch": best_epoch,
             "deployment_limitation": (
-                "F-08 UNRESOLVED: Model B trains on multi-hot skill cosine proxy while online "
-                "serving supplies Model A embeddings/confidence; offline benchmark only."
+                "Synthetic benchmark model only; production promotion blocked by F-03 synthetic data gate."
+                if use_model_a_oof
+                else "F-08 UNRESOLVED in proxy mode: Model B trained on skill cosine proxy rather than Model A OOF outputs."
             ),
         }
         tracker.log_metrics({f"test_{k}": v for k, v in test_final.items()})
@@ -901,6 +1134,9 @@ def train_ranking_model(cfg: dict[str, Any]) -> RegisteredModelRecord:
         with tempfile.TemporaryDirectory() as tmpdir:
             art_dir = Path(tmpdir)
             split_manifest.save(art_dir / "split_manifest.json")
+            (art_dir / "feature_contract.json").write_text(
+                json.dumps(contract_meta, indent=2), encoding="utf-8"
+            )
             torch.save(
                 {
                     "model_name": "ranking",
@@ -910,6 +1146,9 @@ def train_ranking_model(cfg: dict[str, Any]) -> RegisteredModelRecord:
                     "model_state_dict": model.state_dict(),
                     "split_strategy": split_manifest.split_strategy,
                     "split_manifest_sha256": split_manifest.split_fingerprint_sha256,
+                    "feature_contract_version": contract_meta["contract_version"],
+                    "feature_contract_sha256": contract_meta["schema_sha256"],
+                    "upstream_matching_version": resolved_matching_ver,
                 },
                 art_dir / "model.pt",
             )
@@ -928,19 +1167,27 @@ def train_ranking_model(cfg: dict[str, Any]) -> RegisteredModelRecord:
                 best_checkpoint_info={"best_epoch": best_epoch, "best_val_ndcg_at_5": best_ndcg},
                 mlflow_run_id=tracker.run_id,
                 preprocessing_notes=[
-                    "F-08 known limitation: features[0..1] use skill cosine proxy during training vs Model A outputs at serving.",
-                    "Features[2..7] directly mirror the synthetic rubric components; high synthetic NDCG does not imply real-world hiring accuracy.",
+                    f"Feature contract: {contract_meta['contract_version']} (sha256={contract_meta['schema_sha256'][:16]}).",
+                    (
+                        f"F-08 aligned: K-fold candidate-disjoint OOF Model A on train; exact matching:{resolved_matching_ver} on val/test/serving."
+                        if use_model_a_oof
+                        else "Legacy proxy mode: features[0..1] use skill cosine proxy."
+                    ),
                 ],
             )
             (art_dir / "training_manifest.json").write_text(json.dumps(t_manifest, indent=2), encoding="utf-8")
             tracker.log_artifacts(art_dir)
 
-            registry = ModelRegistry(cfg.get("registry_dir", "./models_store"))
+            registry = ModelRegistry(registry_dir)
             gov = _default_governance_metadata(
                 bundle=bundle,
                 split_manifest=split_manifest,
-                feature_contract_compatible=False,  # F-08 unresolved
-                notes=["Blocked from production by F-03 (synthetic) and F-08 (training-serving feature skew)."],
+                feature_contract_compatible=use_model_a_oof,
+                notes=[
+                    "Feature contract parity verified (F-08); remains experimental under F-03 synthetic gate."
+                    if use_model_a_oof
+                    else "Blocked from production by F-03 (synthetic) and F-08 (training-serving feature skew)."
+                ],
             )
             record = registry.register_model(
                 model_name="ranking",
