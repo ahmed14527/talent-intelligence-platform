@@ -4,17 +4,22 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import random
 import subprocess
-from contextlib import nullcontext, suppress
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 import numpy as np
 import torch
 
 from ml.datasets.taxonomy import TalentTaxonomy
+
+_logger = logging.getLogger(__name__)
 
 DEGREE_TO_IDX: dict[str, int] = {
     "bootcamp": 0,
@@ -152,8 +157,41 @@ def compute_pair_ranking_features(
     ]
 
 
+def normalize_mlflow_tracking_uri(raw_uri: str) -> tuple[str, Path | None]:
+    """Convert any local path, file:// URI, or http(s):// URI into a valid MLflow tracking URI.
+
+    Fixes F-09 (WinError 161 on sequential Windows runs): uses `urllib.parse.urlparse` +
+    `urllib.request.url2pathname` instead of stripping `file:` and passing `///D:/...` to Path().
+    """
+    uri = raw_uri.strip()
+    parsed = urlparse(uri)
+
+    # Remote HTTP/HTTPS/Databricks/SQL tracking servers remain untouched URIs
+    if parsed.scheme in ("http", "https", "databricks", "postgresql", "mysql", "sqlite", "mssql"):
+        return uri, None
+
+    # Windows drive letter parsed as scheme (e.g. "D:\\mlruns" -> scheme="d")
+    if len(parsed.scheme) == 1 and parsed.scheme.isalpha():
+        local_path = Path(uri).resolve()
+        return local_path.as_uri(), local_path
+
+    if parsed.scheme == "file":
+        if parsed.netloc and parsed.netloc not in ("", "localhost"):
+            raw_fs = f"//{parsed.netloc}{parsed.path}"
+        else:
+            raw_fs = parsed.path
+        fs_path_str = url2pathname(raw_fs)
+        # Handle relative `file:./mlruns` where urlparse puts `./mlruns` in `path`
+        local_path = Path(fs_path_str).resolve()
+        return local_path.as_uri(), local_path
+
+    # Plain relative or POSIX path
+    local_path = Path(uri).resolve()
+    return local_path.as_uri(), local_path
+
+
 class MLflowTracker:
-    """Safe MLflow experiment tracker supporting local file tracking URIs."""
+    """Reliable MLflow experiment tracker supporting Windows/POSIX file URIs and HTTP servers (F-09)."""
 
     def __init__(self, experiment_name: str, tracking_uri: str | None = None, enabled: bool = True) -> None:
         self.enabled = enabled
@@ -161,26 +199,47 @@ class MLflowTracker:
         self.tracking_uri: str = tracking_uri or os.getenv("MLFLOW_TRACKING_URI") or "file:./mlruns"
         self._mlflow: Any = None
         self.run_id: str | None = None
+        self.last_error: str | None = None
+        self.tracking_status: str = "disabled" if not enabled else "pending"
 
     def start_run(self, run_name: str, tags: dict[str, str] | None = None) -> Any:
         if not self.enabled:
+            self.tracking_status = "disabled"
             return nullcontext()
         try:
+            # Bound MLflow HTTP retries/timeout so unreachable tracking servers fail fast
+            os.environ.setdefault("MLFLOW_HTTP_REQUEST_TIMEOUT", "10")
+            os.environ.setdefault("MLFLOW_HTTP_REQUEST_MAX_RETRIES", "1")
+            os.environ.setdefault("MLFLOW_HTTP_REQUEST_BACKOFF_FACTOR", "1")
             import mlflow
 
             self._mlflow = mlflow
-            uri = self.tracking_uri
-            if uri.startswith("file:"):
-                raw_path = Path(uri.removeprefix("file:")).resolve()
-                raw_path.mkdir(parents=True, exist_ok=True)
-                uri = raw_path.as_uri()
-            mlflow.set_tracking_uri(uri)
+            normalized_uri, local_dir = normalize_mlflow_tracking_uri(self.tracking_uri)
+            if local_dir is not None:
+                local_dir.mkdir(parents=True, exist_ok=True)
+
+            # Avoid stale nested active runs leaking across sequential trainings
+            if mlflow.active_run() is not None:
+                mlflow.end_run()
+
+            mlflow.set_tracking_uri(normalized_uri)
             mlflow.set_experiment(self.experiment_name)
             run = mlflow.start_run(run_name=run_name, tags=tags or {})
             self.run_id = run.info.run_id
+            self.last_error = None
+            self.tracking_status = "logged"
             return run
-        except Exception:
+        except Exception as exc:
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            self.tracking_status = "failed"
             self.enabled = False
+            self.run_id = None
+            _logger.warning(
+                "MLflow tracking failed for experiment '%s' (uri=%s): %s",
+                self.experiment_name,
+                self.tracking_uri,
+                self.last_error,
+            )
             return nullcontext()
 
     def log_params(self, params: dict[str, Any]) -> None:
@@ -192,18 +251,27 @@ class MLflowTracker:
                 flat[k] = json.dumps(v)[:250]
             else:
                 flat[k] = str(v)[:250]
-        with suppress(Exception):
+        try:
             self._mlflow.log_params(flat)
+        except Exception as exc:
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            _logger.warning("MLflow log_params failed: %s", self.last_error)
 
     def log_metrics(self, metrics: dict[str, float], step: int | None = None) -> None:
         if not self.enabled or self._mlflow is None:
             return
         clean = {k: float(v) for k, v in metrics.items() if isinstance(v, (int, float))}
-        with suppress(Exception):
+        try:
             self._mlflow.log_metrics(clean, step=step)
+        except Exception as exc:
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            _logger.warning("MLflow log_metrics failed: %s", self.last_error)
 
     def log_artifacts(self, local_dir: Path) -> None:
         if not self.enabled or self._mlflow is None:
             return
-        with suppress(Exception):
+        try:
             self._mlflow.log_artifacts(str(local_dir))
+        except Exception as exc:
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            _logger.warning("MLflow log_artifacts failed: %s", self.last_error)
