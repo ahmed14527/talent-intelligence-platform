@@ -107,7 +107,7 @@ class TalentTaxonomy:
 
     def normalize_skill(self, raw_skill: str) -> tuple[str, str | None]:
         """Map raw skill string to (canonical_name, taxonomy_id or None)."""
-        key = self._clean_key(raw_skill)
+        key = self._clean_key(raw_skill).strip(".,;:!()[]{}\"'`•-*")
         if key in self.alias_to_canonical:
             canon = self.alias_to_canonical[key]
             return canon, self.skills[canon].id
@@ -117,8 +117,38 @@ class TalentTaxonomy:
             return canon, self.skills[canon].id
         return underscored, None
 
-    def extract_skills_from_text(self, text: str) -> list[tuple[str, str]]:
-        """Deterministically extract canonical taxonomy skills mentioned in free text."""
+    # Short/common English aliases that can cause false positives in free-form prose
+    _PROSE_AMBIGUOUS_ALIASES: dict[str, re.Pattern[str]] = {
+        # "cv" in "candidate CV" / "resume/cv" must not falsely trigger computer_vision
+        "cv": re.compile(r"\b(computer\s+vision|opencv|image\s+recognition|object\s+detection|vision\s+model)\b", re.IGNORECASE),
+        # "go" as English verb ("go to", "to go", "go beyond") must not trigger Go language
+        "go": re.compile(
+            r"(?:\bGolang\b|\bGo\s+(?:programming|language|developer|engineer|backend|services?|microservices?)\b|"
+            r"(?:in|with|using|of|skills?:|,|/|;)\s+Go\b(?!(?:\s+(?:to|beyond|through|into|from|on|up|down|out|back|ahead|for|with|about|around|over|under|by|at|as|in)\b)))"
+        ),
+        # "search" in "in search of" / "job search" must not trigger information_retrieval
+        "search": re.compile(r"\b(search\s+(?:engine|ranking|retrieval|relevance|indexing)|semantic\s+search|vector\s+search|elasticsearch)\b", re.IGNORECASE),
+        # "rest" in "the rest of" must not trigger rest_api
+        "rest": re.compile(r"\b(rest\s*apis?|restful|rest\s+services?|rest\s+endpoints?)\b", re.IGNORECASE),
+        # "spring" as season must not trigger spring_boot
+        "spring": re.compile(r"\b(spring\s*boot|spring\s+framework|spring\s+cloud|spring\s+mvc|java\s+spring)\b", re.IGNORECASE),
+        # "spark" as verb ("spark interest") must not trigger apache_spark
+        "spark": re.compile(r"\b(apache\s+spark|pyspark|spark\s+sql|spark\s+streaming|databricks|hadoop|etl)\b", re.IGNORECASE),
+        # "bi" inside ordinary prose (only allow uppercase BI or "power bi" / "business intelligence")
+        "bi": re.compile(r"(?:\bPower\s*BI\b|\bBI\s+(?:tools?|dashboards?|reporting|analytics)\b|\bbusiness\s+intelligence\b)", re.IGNORECASE),
+    }
+
+    def extract_skills_from_text(self, text: str, *, strict_prose: bool = True) -> list[tuple[str, str]]:
+        """Deterministically extract canonical taxonomy skills mentioned in free text.
+
+        When `strict_prose=True` (default), guards short/ambiguous aliases (e.g., `cv`,
+        `go`, `search`, `rest`, `spring`, `spark`, `bi`) against common English prose
+        false positives so unrelated words are never hallucinated as technical skills.
+        """
+        if not text or not text.strip():
+            return []
+        # Replace non-technical characters (including Arabic script & punctuation) with spaces
+        # while preserving +, #, ., /, - inside technical identifiers like C++, C#, Node.js, CI/CD.
         lowered = " " + re.sub(r"[^a-z0-9+#./\-\s]", " ", text.lower()) + " "
         found: dict[str, str] = {}
         # Sort longest aliases first so multi-word aliases match accurately
@@ -127,7 +157,14 @@ class TalentTaxonomy:
         ):
             if len(alias) <= 1:
                 continue
-            pattern = r"(?<![a-z0-9_])" + re.escape(alias) + r"(?![a-z0-9_])"
+            if (
+                strict_prose
+                and alias in self._PROSE_AMBIGUOUS_ALIASES
+                and not self._PROSE_AMBIGUOUS_ALIASES[alias].search(text)
+            ):
+                continue
+            # Disallow matching inside hyphenated English words (e.g., "bi-weekly", "on-the-go")
+            pattern = r"(?<![a-z0-9_\-])" + re.escape(alias) + r"(?![a-z0-9_\-])"
             if re.search(pattern, lowered):
                 found[canon] = self.skills[canon].id
         return sorted(found.items())

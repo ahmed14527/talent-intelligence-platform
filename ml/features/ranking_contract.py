@@ -14,6 +14,7 @@ from typing import Any
 import numpy as np
 
 from ml.datasets.taxonomy import TalentTaxonomy
+from ml.preprocessing.skill_extractor import normalize_skill_list
 from ml.training.utils import DEGREE_TO_IDX
 
 RANKING_FEATURE_CONTRACT_VERSION = "ranking_feature_contract:v2"
@@ -161,9 +162,9 @@ def extract_canonical_ranking_features(
     if not np.isfinite(semantic_similarity) or not np.isfinite(calibrated_confidence):
         raise FeatureContractError("Non-finite Model A similarity or confidence supplied to ranker.")
 
-    c_set = {taxonomy.normalize_skill(s)[0] for s in candidate_skills if str(s).strip()}
-    req_set = {taxonomy.normalize_skill(s)[0] for s in job_required_skills if str(s).strip()}
-    pref_set = {taxonomy.normalize_skill(s)[0] for s in job_preferred_skills if str(s).strip()}
+    c_set = set(normalize_skill_list(candidate_skills, taxonomy))
+    req_set = set(normalize_skill_list(job_required_skills, taxonomy))
+    pref_set = set(normalize_skill_list(job_preferred_skills, taxonomy)) - req_set
 
     req_overlap = len(c_set & req_set) / max(1, len(req_set))
     pref_overlap = len(c_set & pref_set) / max(1, len(pref_set)) if pref_set else 0.5
