@@ -60,6 +60,15 @@ class Settings(BaseSettings):
     celery_task_always_eager: bool = False
     celery_broker_connect_timeout_seconds: float = 2.0
     celery_broker_socket_timeout_seconds: float = 2.0
+    # STG-BUG-03: Bounded task limits & visibility_timeout (> task_time_limit) so whole-container SIGKILL
+    # redelivers promptly (default 180s instead of 3600s) without prematurely duplicating running tasks.
+    celery_task_soft_time_limit_seconds: int = Field(default=120, ge=5, le=3600)
+    celery_task_time_limit_seconds: int = Field(default=150, ge=10, le=3600)
+    celery_visibility_timeout_seconds: int = Field(default=180, ge=15, le=7200)
+
+    # TLS / HSTS (enable ONLY when serving over verified HTTPS ingress — STG-SEC-03)
+    enable_hsts: bool = False
+    hsts_max_age_seconds: int = Field(default=31536000, ge=300)
 
     # Distributed Rate Limiting & Trusted Proxies (F-14)
     rate_limit_backend: Literal["redis", "memory"] = "memory"
@@ -108,6 +117,15 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_production_secrets(self) -> Settings:
+        if self.celery_task_soft_time_limit_seconds >= self.celery_task_time_limit_seconds:
+            raise ValueError(
+                "celery_task_soft_time_limit_seconds must be strictly less than celery_task_time_limit_seconds."
+            )
+        if self.celery_visibility_timeout_seconds <= self.celery_task_time_limit_seconds:
+            raise ValueError(
+                "celery_visibility_timeout_seconds must exceed celery_task_time_limit_seconds "
+                "to prevent premature duplicate delivery of legitimately running tasks."
+            )
         if self.app_env == "production":
             if (
                 "dev-only" in self.jwt_secret_key.lower()
