@@ -1,0 +1,256 @@
+"""Security primitives: Argon2id password hashing, JWT tokens, RBAC, rate limiting, and upload guards."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import secrets
+import threading
+import time
+from collections import defaultdict, deque
+from datetime import UTC, datetime, timedelta
+from enum import StrEnum
+from typing import Any
+
+import jwt
+from argon2 import PasswordHasher
+from argon2.exceptions import VerifyMismatchError
+
+from backend.app.core.config import Settings
+from backend.app.core.exceptions import AuthenticationError, RateLimitError
+
+_password_hasher = PasswordHasher(
+    time_cost=2,
+    memory_cost=65536,
+    parallelism=2,
+    hash_len=32,
+    salt_len=16,
+)
+
+
+class Role(StrEnum):
+    """Organization-scoped RBAC roles."""
+
+    OWNER = "owner"
+    ADMIN = "admin"
+    RECRUITER = "recruiter"
+    ML_ENGINEER = "ml_engineer"
+    VIEWER = "viewer"
+
+
+class Permission(StrEnum):
+    """Fine-grained RBAC permissions."""
+
+    ORG_MANAGE = "org:manage"
+    MEMBERS_MANAGE = "members:manage"
+    CANDIDATES_READ = "candidates:read"
+    CANDIDATES_WRITE = "candidates:write"
+    CANDIDATES_DELETE = "candidates:delete"
+    JOBS_READ = "jobs:read"
+    JOBS_WRITE = "jobs:write"
+    MATCHING_RUN = "matching:run"
+    RANKING_RUN = "ranking:run"
+    RECOMMENDATIONS_RUN = "recommendations:run"
+    ML_READ = "ml:read"
+    ML_MANAGE = "ml:manage"
+    AUDIT_READ = "audit:read"
+
+
+ROLE_PERMISSIONS: dict[Role, frozenset[Permission]] = {
+    Role.OWNER: frozenset(Permission),
+    Role.ADMIN: frozenset(
+        {
+            Permission.ORG_MANAGE,
+            Permission.MEMBERS_MANAGE,
+            Permission.CANDIDATES_READ,
+            Permission.CANDIDATES_WRITE,
+            Permission.CANDIDATES_DELETE,
+            Permission.JOBS_READ,
+            Permission.JOBS_WRITE,
+            Permission.MATCHING_RUN,
+            Permission.RANKING_RUN,
+            Permission.RECOMMENDATIONS_RUN,
+            Permission.ML_READ,
+            Permission.ML_MANAGE,
+            Permission.AUDIT_READ,
+        }
+    ),
+    Role.RECRUITER: frozenset(
+        {
+            Permission.CANDIDATES_READ,
+            Permission.CANDIDATES_WRITE,
+            Permission.JOBS_READ,
+            Permission.JOBS_WRITE,
+            Permission.MATCHING_RUN,
+            Permission.RANKING_RUN,
+            Permission.RECOMMENDATIONS_RUN,
+            Permission.ML_READ,
+        }
+    ),
+    Role.ML_ENGINEER: frozenset(
+        {
+            Permission.CANDIDATES_READ,
+            Permission.JOBS_READ,
+            Permission.MATCHING_RUN,
+            Permission.RANKING_RUN,
+            Permission.RECOMMENDATIONS_RUN,
+            Permission.ML_READ,
+            Permission.ML_MANAGE,
+            Permission.AUDIT_READ,
+        }
+    ),
+    Role.VIEWER: frozenset(
+        {
+            Permission.CANDIDATES_READ,
+            Permission.JOBS_READ,
+            Permission.ML_READ,
+        }
+    ),
+}
+
+
+def has_permission(role: str, permission: Permission) -> bool:
+    """Return True if the given role grants the requested permission."""
+    try:
+        role_enum = Role(role)
+    except ValueError:
+        return False
+    return permission in ROLE_PERMISSIONS[role_enum]
+
+
+def hash_password(plain_password: str) -> str:
+    """Hash a plaintext password using Argon2id."""
+    return _password_hasher.hash(plain_password)
+
+
+def verify_password(plain_password: str, password_hash: str) -> bool:
+    """Constant-time verification of a password against its Argon2id hash."""
+    try:
+        return _password_hasher.verify(password_hash, plain_password)
+    except VerifyMismatchError:
+        return False
+    except Exception:
+        return False
+
+
+def create_access_token(
+    *,
+    subject: str,
+    organization_id: str,
+    role: str,
+    settings: Settings,
+    extra_claims: dict[str, Any] | None = None,
+) -> tuple[str, int]:
+    """Create a signed JWT access token bound to a specific user and organization."""
+    now = datetime.now(UTC)
+    expires_delta = timedelta(minutes=settings.access_token_expire_minutes)
+    exp = now + expires_delta
+    payload: dict[str, Any] = {
+        "sub": subject,
+        "org_id": organization_id,
+        "role": role,
+        "type": "access",
+        "iat": int(now.timestamp()),
+        "exp": int(exp.timestamp()),
+        "jti": secrets.token_hex(16),
+    }
+    if extra_claims:
+        payload.update(extra_claims)
+    token = jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
+    return token, int(expires_delta.total_seconds())
+
+
+def decode_access_token(token: str, settings: Settings) -> dict[str, Any]:
+    """Decode and validate a JWT access token."""
+    try:
+        payload = jwt.decode(
+            token,
+            settings.jwt_secret_key,
+            algorithms=[settings.jwt_algorithm],
+            options={"require": ["sub", "org_id", "role", "exp", "type"]},
+        )
+    except jwt.ExpiredSignatureError as exc:
+        raise AuthenticationError("Access token has expired.") from exc
+    except jwt.InvalidTokenError as exc:
+        raise AuthenticationError("Invalid access token.") from exc
+
+    if payload.get("type") != "access":
+        raise AuthenticationError("Token type is not an access token.")
+    return payload
+
+
+def generate_refresh_token() -> tuple[str, str]:
+    """Generate a high-entropy opaque refresh token and its SHA-256 storage hash."""
+    raw = secrets.token_urlsafe(48)
+    digest = hash_token(raw)
+    return raw, digest
+
+
+def hash_token(raw_token: str) -> str:
+    """Hash opaque tokens with SHA-256 for safe database persistence."""
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def constant_time_equals(a: str, b: str) -> bool:
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
+class SlidingWindowRateLimiter:
+    """Thread-safe in-memory sliding-window rate limiter with Redis-compatible interface."""
+
+    def __init__(self, max_requests: int = 120, window_seconds: int = 60) -> None:
+        self.max_requests = max_requests
+        self.window_seconds = window_seconds
+        self._lock = threading.Lock()
+        self._buckets: dict[str, deque[float]] = defaultdict(deque)
+
+    def check(self, key: str) -> None:
+        now = time.monotonic()
+        cutoff = now - self.window_seconds
+        with self._lock:
+            bucket = self._buckets[key]
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            if len(bucket) >= self.max_requests:
+                raise RateLimitError(
+                    "Rate limit exceeded. Please retry later.",
+                    details={"window_seconds": self.window_seconds, "limit": self.max_requests},
+                )
+            bucket.append(now)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._buckets.clear()
+
+
+class MalwareScanner:
+    """Pluggable interface for scanning uploaded candidate files (e.g. ClamAV / ICAP)."""
+
+    _EICAR_SIGNATURE = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
+
+    def scan_bytes(self, content: bytes, filename: str) -> tuple[bool, str]:
+        """Return (is_clean, reason). Rejects EICAR test signatures and embedded executables."""
+        if self._EICAR_SIGNATURE in content:
+            return False, "Malware signature detected (EICAR test pattern)."
+        if content.startswith(b"MZ") or content.startswith(b"\x7fELF"):
+            return False, f"Executable binary payload rejected for file '{filename}'."
+        return True, "clean"
+
+
+def validate_upload_magic_bytes(content: bytes, extension: str) -> bool:
+    """Verify file magic headers match declared upload extension."""
+    ext = extension.lower()
+    if ext == ".pdf":
+        return content.startswith(b"%PDF-")
+    if ext == ".docx":
+        return content.startswith(b"PK\x03\x04")
+    if ext == ".txt":
+        # Ensure content does not contain NUL bytes and decodes cleanly as UTF-8
+        if b"\x00" in content:
+            return False
+        try:
+            content.decode("utf-8")
+            return True
+        except UnicodeDecodeError:
+            return False
+    return False
