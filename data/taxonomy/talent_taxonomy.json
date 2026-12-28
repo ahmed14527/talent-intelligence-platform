@@ -1,0 +1,212 @@
+{
+  "metadata": {
+    "name": "ESCO-ONET-Aligned Talent Skill & Occupation Taxonomy",
+    "version": "1.0.0",
+    "reference_ontologies": [
+      "ESCO (European Skills, Competences, Qualifications and Occupations) v1.1 - CC BY 4.0",
+      "O*NET Content Model 28.x (U.S. Department of Labor) - CC BY 4.0"
+    ],
+    "notes": "Curated domain subset mapping canonical technical and leadership skills to ESCO/O*NET-style codes, aliases, and empirically grounded transferable relationships. External full ESCO/O*NET exports can be loaded via the DatasetAdapter interface."
+  },
+  "skills": [
+    {"id": "ESCO-SK-PY", "canonical_name": "python", "category": "programming", "aliases": ["py", "python3", "python 3"], "transferable_to": [{"skill": "sql", "weight": 0.45}, {"skill": "go", "weight": 0.55}, {"skill": "java", "weight": 0.50}]},
+    {"id": "ESCO-SK-TS", "canonical_name": "typescript", "category": "programming", "aliases": ["ts", "type script"], "transferable_to": [{"skill": "javascript", "weight": 0.92}, {"skill": "react", "weight": 0.65}]},
+    {"id": "ESCO-SK-JS", "canonical_name": "javascript", "category": "programming", "aliases": ["js", "ecmascript", "es6"], "transferable_to": [{"skill": "typescript", "weight": 0.85}, {"skill": "nodejs", "weight": 0.72}]},
+    {"id": "ESCO-SK-GO", "canonical_name": "go", "category": "programming", "aliases": ["golang"], "transferable_to": [{"skill": "rust", "weight": 0.60}, {"skill": "python", "weight": 0.55}, {"skill": "java", "weight": 0.58}]},
+    {"id": "ESCO-SK-JAVA", "canonical_name": "java", "category": "programming", "aliases": ["jdk", "jvm", "java17", "java21"], "transferable_to": [{"skill": "kotlin", "weight": 0.82}, {"skill": "csharp", "weight": 0.75}, {"skill": "go", "weight": 0.55}]},
+    {"id": "ESCO-SK-RUST", "canonical_name": "rust", "category": "programming", "aliases": ["rustlang"], "transferable_to": [{"skill": "cpp", "weight": 0.76}, {"skill": "go", "weight": 0.60}]},
+    {"id": "ESCO-SK-CPP", "canonical_name": "cpp", "category": "programming", "aliases": ["c++", "cplusplus", "c++17", "c++20"], "transferable_to": [{"skill": "rust", "weight": 0.74}, {"skill": "cuda", "weight": 0.65}]},
+    {"id": "ESCO-SK-SQL", "canonical_name": "sql", "category": "data_engineering", "aliases": ["t-sql", "plsql", "ansi sql"], "transferable_to": [{"skill": "postgresql", "weight": 0.82}, {"skill": "mysql", "weight": 0.82}, {"skill": "dbt", "weight": 0.65}]},
+    {"id": "ESCO-SK-KOTLIN", "canonical_name": "kotlin", "category": "programming", "aliases": ["kt"], "transferable_to": [{"skill": "java", "weight": 0.84}]},
+    {"id": "ESCO-SK-CSHARP", "canonical_name": "csharp", "category": "programming", "aliases": ["c#", ".net", "dotnet"], "transferable_to": [{"skill": "java", "weight": 0.76}]},
+
+    {"id": "ESCO-SK-TORCH", "canonical_name": "pytorch", "category": "ml_ai", "aliases": ["torch", "py torch", "pytorch lightning"], "transferable_to": [{"skill": "tensorflow", "weight": 0.78}, {"skill": "deep_learning", "weight": 0.88}, {"skill": "huggingface", "weight": 0.75}]},
+    {"id": "ESCO-SK-TF", "canonical_name": "tensorflow", "category": "ml_ai", "aliases": ["tf", "keras", "tf2"], "transferable_to": [{"skill": "pytorch", "weight": 0.78}, {"skill": "deep_learning", "weight": 0.86}]},
+    {"id": "ESCO-SK-SKLEARN", "canonical_name": "scikit_learn", "category": "ml_ai", "aliases": ["scikit-learn", "sklearn"], "transferable_to": [{"skill": "machine_learning", "weight": 0.85}, {"skill": "xgboost", "weight": 0.72}]},
+    {"id": "ESCO-SK-ML", "canonical_name": "machine_learning", "category": "ml_ai", "aliases": ["ml", "classical ml", "statistical learning"], "transferable_to": [{"skill": "deep_learning", "weight": 0.70}, {"skill": "scikit_learn", "weight": 0.80}]},
+    {"id": "ESCO-SK-DL", "canonical_name": "deep_learning", "category": "ml_ai", "aliases": ["dl", "neural networks", "transformers"], "transferable_to": [{"skill": "pytorch", "weight": 0.80}, {"skill": "nlp", "weight": 0.74}, {"skill": "computer_vision", "weight": 0.70}]},
+    {"id": "ESCO-SK-NLP", "canonical_name": "nlp", "category": "ml_ai", "aliases": ["natural language processing", "llms", "text mining"], "transferable_to": [{"skill": "huggingface", "weight": 0.80}, {"skill": "information_retrieval", "weight": 0.72}]},
+    {"id": "ESCO-SK-HF", "canonical_name": "huggingface", "category": "ml_ai", "aliases": ["hugging face", "hf transformers", "tokenizers"], "transferable_to": [{"skill": "pytorch", "weight": 0.74}, {"skill": "nlp", "weight": 0.78}]},
+    {"id": "ESCO-SK-CV", "canonical_name": "computer_vision", "category": "ml_ai", "aliases": ["cv", "opencv", "image recognition"], "transferable_to": [{"skill": "deep_learning", "weight": 0.78}, {"skill": "pytorch", "weight": 0.70}]},
+    {"id": "ESCO-SK-IR", "canonical_name": "information_retrieval", "category": "ml_ai", "aliases": ["search", "ranking", "learning to rank", "ltr", "recsys", "recommender systems"], "transferable_to": [{"skill": "nlp", "weight": 0.68}, {"skill": "machine_learning", "weight": 0.74}]},
+    {"id": "ESCO-SK-XGB", "canonical_name": "xgboost", "category": "ml_ai", "aliases": ["lightgbm", "catboost", "gradient boosting", "gbdt"], "transferable_to": [{"skill": "scikit_learn", "weight": 0.76}, {"skill": "machine_learning", "weight": 0.78}]},
+    {"id": "ESCO-SK-MLFLOW", "canonical_name": "mlflow", "category": "ml_ai", "aliases": ["ml flow", "experiment tracking", "model registry"], "transferable_to": [{"skill": "mlops", "weight": 0.82}, {"skill": "dvc", "weight": 0.68}]},
+    {"id": "ESCO-SK-MLOPS", "canonical_name": "mlops", "category": "ml_ai", "aliases": ["ml ops", "model serving", "ml platform"], "transferable_to": [{"skill": "mlflow", "weight": 0.80}, {"skill": "kubernetes", "weight": 0.68}, {"skill": "docker", "weight": 0.74}]},
+    {"id": "ESCO-SK-DVC", "canonical_name": "dvc", "category": "ml_ai", "aliases": ["data version control"], "transferable_to": [{"skill": "mlops", "weight": 0.70}, {"skill": "mlflow", "weight": 0.65}]},
+    {"id": "ESCO-SK-CUDA", "canonical_name": "cuda", "category": "ml_ai", "aliases": ["gpu computing", "tensorrt", "triton"], "transferable_to": [{"skill": "cpp", "weight": 0.66}, {"skill": "pytorch", "weight": 0.64}]},
+
+    {"id": "ESCO-SK-SPARK", "canonical_name": "apache_spark", "category": "data_engineering", "aliases": ["spark", "pyspark"], "transferable_to": [{"skill": "airflow", "weight": 0.64}, {"skill": "kafka", "weight": 0.62}, {"skill": "polars", "weight": 0.68}]},
+    {"id": "ESCO-SK-AIRFLOW", "canonical_name": "airflow", "category": "data_engineering", "aliases": ["apache airflow", "dagster", "prefect"], "transferable_to": [{"skill": "dbt", "weight": 0.65}, {"skill": "apache_spark", "weight": 0.60}]},
+    {"id": "ESCO-SK-KAFKA", "canonical_name": "kafka", "category": "data_engineering", "aliases": ["apache kafka", "event streaming"], "transferable_to": [{"skill": "rabbitmq", "weight": 0.72}, {"skill": "distributed_systems", "weight": 0.70}]},
+    {"id": "ESCO-SK-DBT", "canonical_name": "dbt", "category": "data_engineering", "aliases": ["data build tool"], "transferable_to": [{"skill": "sql", "weight": 0.80}, {"skill": "data_warehousing", "weight": 0.76}]},
+    {"id": "ESCO-SK-DW", "canonical_name": "data_warehousing", "category": "data_engineering", "aliases": ["snowflake", "bigquery", "redshift", "etl"], "transferable_to": [{"skill": "sql", "weight": 0.78}, {"skill": "dbt", "weight": 0.74}]},
+    {"id": "ESCO-SK-PANDAS", "canonical_name": "pandas", "category": "data_engineering", "aliases": ["numpy", "scipy", "dataframes"], "transferable_to": [{"skill": "polars", "weight": 0.82}, {"skill": "python", "weight": 0.75}]},
+    {"id": "ESCO-SK-POLARS", "canonical_name": "polars", "category": "data_engineering", "aliases": ["apache arrow"], "transferable_to": [{"skill": "pandas", "weight": 0.84}, {"skill": "apache_spark", "weight": 0.66}]},
+    {"id": "ESCO-SK-STATS", "canonical_name": "statistics", "category": "data_engineering", "aliases": ["a/b testing", "experimentation", "causal inference", "probability"], "transferable_to": [{"skill": "machine_learning", "weight": 0.72}, {"skill": "data_visualization", "weight": 0.62}]},
+    {"id": "ESCO-SK-DATAVIZ", "canonical_name": "data_visualization", "category": "data_engineering", "aliases": ["tableau", "powerbi", "matplotlib", "plotly", "bi"], "transferable_to": [{"skill": "statistics", "weight": 0.60}, {"skill": "sql", "weight": 0.65}]},
+
+    {"id": "ESCO-SK-FASTAPI", "canonical_name": "fastapi", "category": "backend_systems", "aliases": ["fast api", "starlette"], "transferable_to": [{"skill": "django", "weight": 0.74}, {"skill": "flask", "weight": 0.82}, {"skill": "rest_api", "weight": 0.85}]},
+    {"id": "ESCO-SK-DJANGO", "canonical_name": "django", "category": "backend_systems", "aliases": ["django rest framework", "drf"], "transferable_to": [{"skill": "fastapi", "weight": 0.76}, {"skill": "flask", "weight": 0.78}]},
+    {"id": "ESCO-SK-FLASK", "canonical_name": "flask", "category": "backend_systems", "aliases": [], "transferable_to": [{"skill": "fastapi", "weight": 0.80}, {"skill": "django", "weight": 0.72}]},
+    {"id": "ESCO-SK-NODE", "canonical_name": "nodejs", "category": "backend_systems", "aliases": ["node", "node.js", "express", "nestjs"], "transferable_to": [{"skill": "typescript", "weight": 0.75}, {"skill": "rest_api", "weight": 0.78}]},
+    {"id": "ESCO-SK-SPRING", "canonical_name": "spring_boot", "category": "backend_systems", "aliases": ["spring", "springboot"], "transferable_to": [{"skill": "java", "weight": 0.84}, {"skill": "rest_api", "weight": 0.78}]},
+    {"id": "ESCO-SK-PG", "canonical_name": "postgresql", "category": "backend_systems", "aliases": ["postgres", "psql", "pg"], "transferable_to": [{"skill": "mysql", "weight": 0.84}, {"skill": "sql", "weight": 0.88}]},
+    {"id": "ESCO-SK-MYSQL", "canonical_name": "mysql", "category": "backend_systems", "aliases": ["mariadb"], "transferable_to": [{"skill": "postgresql", "weight": 0.84}, {"skill": "sql", "weight": 0.86}]},
+    {"id": "ESCO-SK-REDIS", "canonical_name": "redis", "category": "backend_systems", "aliases": ["caching", "memcached"], "transferable_to": [{"skill": "celery", "weight": 0.65}, {"skill": "distributed_systems", "weight": 0.64}]},
+    {"id": "ESCO-SK-CELERY", "canonical_name": "celery", "category": "backend_systems", "aliases": ["task queues", "async workers"], "transferable_to": [{"skill": "redis", "weight": 0.68}, {"skill": "rabbitmq", "weight": 0.72}]},
+    {"id": "ESCO-SK-RABBIT", "canonical_name": "rabbitmq", "category": "backend_systems", "aliases": ["amqp", "message queues"], "transferable_to": [{"skill": "kafka", "weight": 0.70}, {"skill": "celery", "weight": 0.68}]},
+    {"id": "ESCO-SK-REST", "canonical_name": "rest_api", "category": "backend_systems", "aliases": ["rest", "restful", "openapi", "graphql", "grpc"], "transferable_to": [{"skill": "fastapi", "weight": 0.74}, {"skill": "system_design", "weight": 0.70}]},
+    {"id": "ESCO-SK-DISTSYS", "canonical_name": "distributed_systems", "category": "backend_systems", "aliases": ["microservices", "high availability", "scalability"], "transferable_to": [{"skill": "system_design", "weight": 0.86}, {"skill": "kafka", "weight": 0.68}]},
+    {"id": "ESCO-SK-SYSDES", "canonical_name": "system_design", "category": "backend_systems", "aliases": ["software architecture", "architecture"], "transferable_to": [{"skill": "distributed_systems", "weight": 0.84}, {"skill": "technical_leadership", "weight": 0.68}]},
+
+    {"id": "ESCO-SK-REACT", "canonical_name": "react", "category": "frontend_web", "aliases": ["reactjs", "react.js", "nextjs", "next.js"], "transferable_to": [{"skill": "vue", "weight": 0.74}, {"skill": "typescript", "weight": 0.72}]},
+    {"id": "ESCO-SK-VUE", "canonical_name": "vue", "category": "frontend_web", "aliases": ["vuejs", "vue.js", "nuxt"], "transferable_to": [{"skill": "react", "weight": 0.74}, {"skill": "javascript", "weight": 0.76}]},
+    {"id": "ESCO-SK-TAILWIND", "canonical_name": "tailwindcss", "category": "frontend_web", "aliases": ["tailwind", "css", "scss", "html5"], "transferable_to": [{"skill": "ui_ux", "weight": 0.62}]},
+    {"id": "ESCO-SK-UIUX", "canonical_name": "ui_ux", "category": "frontend_web", "aliases": ["figma", "design systems", "accessibility", "a11y"], "transferable_to": [{"skill": "tailwindcss", "weight": 0.60}, {"skill": "product_management", "weight": 0.52}]},
+
+    {"id": "ESCO-SK-DOCKER", "canonical_name": "docker", "category": "cloud_devops", "aliases": ["containers", "docker compose", "containerization"], "transferable_to": [{"skill": "kubernetes", "weight": 0.78}, {"skill": "linux", "weight": 0.70}]},
+    {"id": "ESCO-SK-K8S", "canonical_name": "kubernetes", "category": "cloud_devops", "aliases": ["k8s", "helm", "eks", "gke"], "transferable_to": [{"skill": "docker", "weight": 0.84}, {"skill": "terraform", "weight": 0.68}]},
+    {"id": "ESCO-SK-AWS", "canonical_name": "aws", "category": "cloud_devops", "aliases": ["amazon web services", "ec2", "s3", "lambda"], "transferable_to": [{"skill": "gcp", "weight": 0.78}, {"skill": "azure", "weight": 0.76}]},
+    {"id": "ESCO-SK-GCP", "canonical_name": "gcp", "category": "cloud_devops", "aliases": ["google cloud", "google cloud platform"], "transferable_to": [{"skill": "aws", "weight": 0.78}, {"skill": "azure", "weight": 0.75}]},
+    {"id": "ESCO-SK-AZURE", "canonical_name": "azure", "category": "cloud_devops", "aliases": ["microsoft azure"], "transferable_to": [{"skill": "aws", "weight": 0.76}, {"skill": "gcp", "weight": 0.75}]},
+    {"id": "ESCO-SK-TFM", "canonical_name": "terraform", "category": "cloud_devops", "aliases": ["iac", "infrastructure as code", "pulumi", "ansible"], "transferable_to": [{"skill": "aws", "weight": 0.68}, {"skill": "kubernetes", "weight": 0.65}]},
+    {"id": "ESCO-SK-CICD", "canonical_name": "ci_cd", "category": "cloud_devops", "aliases": ["github actions", "gitlab ci", "jenkins", "devops"], "transferable_to": [{"skill": "docker", "weight": 0.70}, {"skill": "terraform", "weight": 0.64}]},
+    {"id": "ESCO-SK-PROM", "canonical_name": "observability", "category": "cloud_devops", "aliases": ["prometheus", "grafana", "opentelemetry", "datadog", "monitoring"], "transferable_to": [{"skill": "kubernetes", "weight": 0.62}, {"skill": "linux", "weight": 0.64}]},
+    {"id": "ESCO-SK-LINUX", "canonical_name": "linux", "category": "cloud_devops", "aliases": ["bash", "shell", "unix", "networking"], "transferable_to": [{"skill": "docker", "weight": 0.72}, {"skill": "security_engineering", "weight": 0.62}]},
+
+    {"id": "ESCO-SK-SEC", "canonical_name": "security_engineering", "category": "security", "aliases": ["appsec", "owasp", "cybersecurity", "infosec", "zero trust"], "transferable_to": [{"skill": "iam_auth", "weight": 0.78}, {"skill": "cloud_security", "weight": 0.80}]},
+    {"id": "ESCO-SK-IAM", "canonical_name": "iam_auth", "category": "security", "aliases": ["oauth2", "oidc", "jwt", "rbac", "sso"], "transferable_to": [{"skill": "security_engineering", "weight": 0.76}, {"skill": "rest_api", "weight": 0.62}]},
+    {"id": "ESCO-SK-CSEC", "canonical_name": "cloud_security", "category": "security", "aliases": ["devsecops", "soc2", "compliance", "threat modeling"], "transferable_to": [{"skill": "security_engineering", "weight": 0.82}, {"skill": "aws", "weight": 0.64}]},
+
+    {"id": "ESCO-SK-LEAD", "canonical_name": "technical_leadership", "category": "product_leadership", "aliases": ["tech lead", "mentoring", "engineering management", "team leadership"], "transferable_to": [{"skill": "system_design", "weight": 0.70}, {"skill": "product_management", "weight": 0.62}]},
+    {"id": "ESCO-SK-PM", "canonical_name": "product_management", "category": "product_leadership", "aliases": ["roadmap", "agile", "scrum", "stakeholder management"], "transferable_to": [{"skill": "technical_leadership", "weight": 0.62}, {"skill": "data_visualization", "weight": 0.50}]}
+  ],
+  "occupations": [
+    {
+      "id": "ONET-15-2051-ML",
+      "category": "ml_engineer",
+      "title": "Machine Learning Engineer",
+      "core_skills": ["python", "pytorch", "machine_learning", "deep_learning", "scikit_learn", "docker"],
+      "preferred_skills": ["huggingface", "nlp", "mlflow", "mlops", "cuda", "fastapi"],
+      "typical_experience_years": [2, 8],
+      "next_roles": ["senior_ml_engineer", "mlops_engineer", "ai_architect", "engineering_manager"]
+    },
+    {
+      "id": "ONET-15-2051-SRML",
+      "category": "senior_ml_engineer",
+      "title": "Senior / Staff Machine Learning Engineer",
+      "core_skills": ["python", "pytorch", "deep_learning", "nlp", "information_retrieval", "mlops", "system_design"],
+      "preferred_skills": ["huggingface", "cuda", "kubernetes", "mlflow", "technical_leadership"],
+      "typical_experience_years": [5, 14],
+      "next_roles": ["ai_architect", "engineering_manager"]
+    },
+    {
+      "id": "ONET-15-2051-DS",
+      "category": "data_scientist",
+      "title": "Data Scientist",
+      "core_skills": ["python", "sql", "statistics", "scikit_learn", "pandas", "machine_learning"],
+      "preferred_skills": ["xgboost", "data_visualization", "pytorch", "dbt", "mlflow"],
+      "typical_experience_years": [1, 7],
+      "next_roles": ["ml_engineer", "senior_ml_engineer", "data_engineer", "product_manager"]
+    },
+    {
+      "id": "ONET-15-1299-MLOPS",
+      "category": "mlops_engineer",
+      "title": "MLOps / ML Platform Engineer",
+      "core_skills": ["python", "docker", "kubernetes", "mlops", "mlflow", "ci_cd", "observability"],
+      "preferred_skills": ["terraform", "aws", "pytorch", "dvc", "fastapi", "linux"],
+      "typical_experience_years": [3, 10],
+      "next_roles": ["ai_architect", "platform_sre", "engineering_manager"]
+    },
+    {
+      "id": "ONET-15-1252-BE",
+      "category": "backend_engineer",
+      "title": "Backend Software Engineer",
+      "core_skills": ["python", "fastapi", "postgresql", "rest_api", "redis", "docker"],
+      "preferred_skills": ["celery", "kafka", "go", "system_design", "ci_cd", "iam_auth"],
+      "typical_experience_years": [1, 7],
+      "next_roles": ["senior_backend_engineer", "fullstack_engineer", "data_engineer", "mlops_engineer"]
+    },
+    {
+      "id": "ONET-15-1252-SRBE",
+      "category": "senior_backend_engineer",
+      "title": "Senior / Principal Backend Architect",
+      "core_skills": ["python", "postgresql", "distributed_systems", "system_design", "redis", "kubernetes", "observability"],
+      "preferred_skills": ["go", "kafka", "fastapi", "security_engineering", "technical_leadership", "aws"],
+      "typical_experience_years": [5, 15],
+      "next_roles": ["ai_architect", "engineering_manager", "security_engineer"]
+    },
+    {
+      "id": "ONET-15-1254-FE",
+      "category": "frontend_engineer",
+      "title": "Frontend Engineer",
+      "core_skills": ["typescript", "javascript", "react", "tailwindcss", "rest_api"],
+      "preferred_skills": ["ui_ux", "vue", "nodejs", "ci_cd"],
+      "typical_experience_years": [1, 8],
+      "next_roles": ["fullstack_engineer", "product_manager", "engineering_manager"]
+    },
+    {
+      "id": "ONET-15-1252-FS",
+      "category": "fullstack_engineer",
+      "title": "Full-Stack Software Engineer",
+      "core_skills": ["typescript", "react", "python", "fastapi", "postgresql", "docker", "rest_api"],
+      "preferred_skills": ["nodejs", "tailwindcss", "redis", "aws", "ci_cd"],
+      "typical_experience_years": [2, 9],
+      "next_roles": ["senior_backend_engineer", "engineering_manager", "product_manager"]
+    },
+    {
+      "id": "ONET-15-1243-DE",
+      "category": "data_engineer",
+      "title": "Data Engineer",
+      "core_skills": ["python", "sql", "apache_spark", "airflow", "postgresql", "data_warehousing"],
+      "preferred_skills": ["dbt", "kafka", "polars", "docker", "aws", "terraform"],
+      "typical_experience_years": [2, 9],
+      "next_roles": ["mlops_engineer", "ml_engineer", "senior_backend_engineer"]
+    },
+    {
+      "id": "ONET-15-1244-SRE",
+      "category": "platform_sre",
+      "title": "DevOps / Platform SRE",
+      "core_skills": ["linux", "docker", "kubernetes", "terraform", "aws", "ci_cd", "observability"],
+      "preferred_skills": ["python", "go", "gcp", "cloud_security", "distributed_systems"],
+      "typical_experience_years": [2, 10],
+      "next_roles": ["mlops_engineer", "security_engineer", "engineering_manager"]
+    },
+    {
+      "id": "ONET-15-1212-SEC",
+      "category": "security_engineer",
+      "title": "Security / AppSec Engineer",
+      "core_skills": ["security_engineering", "iam_auth", "cloud_security", "linux", "python"],
+      "preferred_skills": ["aws", "kubernetes", "rest_api", "observability", "ci_cd"],
+      "typical_experience_years": [2, 10],
+      "next_roles": ["engineering_manager", "ai_architect"]
+    },
+    {
+      "id": "ONET-15-1299-AIARCH",
+      "category": "ai_architect",
+      "title": "Principal AI Systems Architect",
+      "core_skills": ["pytorch", "system_design", "distributed_systems", "mlops", "nlp", "technical_leadership", "security_engineering"],
+      "preferred_skills": ["kubernetes", "aws", "observability", "information_retrieval", "cuda"],
+      "typical_experience_years": [7, 18],
+      "next_roles": ["engineering_manager"]
+    },
+    {
+      "id": "ONET-11-3021-EM",
+      "category": "engineering_manager",
+      "title": "Engineering Manager",
+      "core_skills": ["technical_leadership", "system_design", "product_management", "ci_cd"],
+      "preferred_skills": ["distributed_systems", "mlops", "security_engineering", "observability"],
+      "typical_experience_years": [6, 18],
+      "next_roles": ["ai_architect", "product_manager"]
+    },
+    {
+      "id": "ONET-15-1299-PM",
+      "category": "product_manager",
+      "title": "Technical Product Manager (AI/Data)",
+      "core_skills": ["product_management", "data_visualization", "statistics", "sql"],
+      "preferred_skills": ["machine_learning", "ui_ux", "technical_leadership", "rest_api"],
+      "typical_experience_years": [3, 12],
+      "next_roles": ["engineering_manager"]
+    }
+  ]
+}
