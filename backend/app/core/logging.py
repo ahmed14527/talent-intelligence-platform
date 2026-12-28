@@ -21,6 +21,7 @@ tenant_id_ctx: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _PHONE_RE = re.compile(r"(?<!\d)(?:\+?\d{1,3}[\s.-]?)?(?:\(?\d{3}\)?[\s.-]?)\d{3}[\s.-]?\d{4}(?!\d)")
 _BEARER_RE = re.compile(r"Bearer\s+[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE)
+_BARE_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
 
 _SENSITIVE_KEYS = frozenset(
     {
@@ -29,10 +30,13 @@ _SENSITIVE_KEYS = frozenset(
         "token",
         "access_token",
         "refresh_token",
+        "invitation_token",
+        "service_token",
         "secret",
         "authorization",
         "email",
         "phone",
+        "full_name",
         "resume_text",
         "raw_resume",
         "ssn",
@@ -41,10 +45,11 @@ _SENSITIVE_KEYS = frozenset(
 
 
 def redact_text(value: str) -> str:
-    """Redact emails, phone numbers, and bearer tokens from log strings."""
+    """Redact emails, phone numbers, bearer tokens, and bare JWTs from log strings."""
     cleaned = _EMAIL_RE.sub("[REDACTED_EMAIL]", value)
     cleaned = _PHONE_RE.sub("[REDACTED_PHONE]", cleaned)
     cleaned = _BEARER_RE.sub("Bearer [REDACTED_TOKEN]", cleaned)
+    cleaned = _BARE_JWT_RE.sub("[REDACTED_JWT]", cleaned)
     return cleaned
 
 

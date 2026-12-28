@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+import tempfile
 import uuid
 from pathlib import Path
+from typing import Any, cast
 
+from sqlalchemy import delete, select, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
 from backend.app.core.config import Settings
-from backend.app.core.exceptions import ConflictError, NotFoundError, ValidationAppError
+from backend.app.core.exceptions import (
+    ConflictError,
+    NotFoundError,
+    ServiceUnavailableError,
+    ValidationAppError,
+)
 from backend.app.core.security import MalwareScanner, validate_upload_magic_bytes
 from backend.app.models import (
     Candidate,
@@ -17,6 +26,7 @@ from backend.app.models import (
     CandidateSkill,
     Job,
     JobRequirement,
+    MatchingResult,
 )
 from backend.app.repositories.talent import AuditRepository, CandidateRepository, JobRepository
 from backend.app.schemas.talent import (
@@ -27,7 +37,11 @@ from backend.app.schemas.talent import (
     ResumeUploadResponse,
 )
 from ml.datasets.taxonomy import get_taxonomy
-from ml.preprocessing.resume_parser import extract_text_from_bytes, parse_resume_text
+from ml.preprocessing.resume_parser import (
+    DocumentSecurityError,
+    extract_document,
+    parse_resume_text,
+)
 from ml.preprocessing.text import sanitize_untrusted_text
 
 
@@ -38,7 +52,13 @@ class CandidateService:
         self.repo = CandidateRepository(db)
         self.audit = AuditRepository(db)
         self.taxonomy = get_taxonomy()
-        self.scanner = MalwareScanner()
+        self.scanner = MalwareScanner(
+            clamav_enabled=settings.clamav_enabled,
+            clamav_host=settings.clamav_host,
+            clamav_port=settings.clamav_port,
+            clamav_timeout_seconds=settings.clamav_timeout_seconds,
+            fail_closed=settings.app_env in ("staging", "production"),
+        )
 
     def create(
         self,
@@ -145,6 +165,7 @@ class CandidateService:
         payload: CandidateUpdate,
     ) -> Candidate:
         cand = self.get(organization_id, candidate_id)
+        expected_version = payload.expected_version if payload.expected_version is not None else cand.version
         if payload.expected_version is not None and payload.expected_version != cand.version:
             raise ConflictError(
                 f"Concurrent modification detected: expected version {payload.expected_version}, "
@@ -154,12 +175,31 @@ class CandidateService:
         data = payload.model_dump(exclude_unset=True, exclude={"skills", "certifications", "expected_version"})
         if "summary" in data and data["summary"] is not None:
             data["summary"], _ = sanitize_untrusted_text(data["summary"])
-        for field, value in data.items():
-            setattr(cand, field, value)
         if payload.certifications is not None:
-            cand.certifications_json = payload.certifications
+            data["certifications_json"] = payload.certifications
+
+        # Atomic conditional UPDATE prevents lost updates under PostgreSQL READ COMMITTED (F-05)
+        new_version = expected_version + 1
+        upd = cast(
+            CursorResult[Any],
+            self.db.execute(
+                update(Candidate)
+                .where(
+                    Candidate.id == cand.id,
+                    Candidate.organization_id == organization_id,
+                    Candidate.version == expected_version,
+                )
+                .values(version=new_version, **data)
+            ),
+        )
+        if (upd.rowcount or 0) != 1:
+            self.db.rollback()
+            raise ConflictError(
+                f"Concurrent modification detected: expected version {expected_version} is stale."
+            )
 
         if payload.skills is not None:
+            self.db.refresh(cand)
             cand.skills.clear()
             self.db.flush()
             seen: set[str] = set()
@@ -180,14 +220,13 @@ class CandidateService:
                     )
                 )
 
-        cand.version += 1
         self.audit.record(
             organization_id=organization_id,
             actor_user_id=actor_user_id,
             action="candidate.update",
             resource_type="candidate",
             resource_id=str(cand.id),
-            metadata={"new_version": cand.version},
+            metadata={"new_version": new_version},
         )
         self.db.commit()
         return self.get(organization_id, candidate_id)
@@ -221,27 +260,73 @@ class CandidateService:
                 f"File content signature does not match declared extension '{ext}'."
             )
 
-        is_clean, scan_reason = self.scanner.scan_bytes(content, safe_name)
-        if not is_clean:
-            self.audit.record(
-                organization_id=organization_id,
-                actor_user_id=actor_user_id,
-                action="candidate.resume_malware_blocked",
-                resource_type="candidate",
-                resource_id=str(cand.id),
-                metadata={"reason": scan_reason, "extension": ext},
+        # Quarantine -> Scan -> Structural Validation -> Safe Parse -> Persist (F-11)
+        quarantine_dir = self.settings.upload_storage_dir / ".quarantine"
+        quarantine_dir.mkdir(parents=True, exist_ok=True)
+        quarantine_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=quarantine_dir, suffix=ext, delete=False
+            ) as tmp_f:
+                tmp_f.write(content)
+                quarantine_path = Path(tmp_f.name)
+
+            scan_res = self.scanner.scan_detailed(content, safe_name)
+            if scan_res.status == "unavailable":
+                self.audit.record(
+                    organization_id=organization_id,
+                    actor_user_id=actor_user_id,
+                    action="candidate.resume_scanner_unavailable",
+                    resource_type="candidate",
+                    resource_id=str(cand.id),
+                    metadata={"scanner": scan_res.scanner_name, "extension": ext},
+                )
+                self.db.commit()
+                raise ServiceUnavailableError(
+                    "File security scanner is temporarily unavailable. Upload rejected (fail closed)."
+                )
+            if not scan_res.clean:
+                self.audit.record(
+                    organization_id=organization_id,
+                    actor_user_id=actor_user_id,
+                    action="candidate.resume_malware_blocked",
+                    resource_type="candidate",
+                    resource_id=str(cand.id),
+                    metadata={
+                        "scanner": scan_res.scanner_name,
+                        "reason": scan_res.reason,
+                        "extension": ext,
+                    },
+                )
+                self.db.commit()
+                raise ValidationAppError(f"Upload rejected by security scanner: {scan_res.reason}")
+
+            try:
+                doc_res = extract_document(content, ext)
+            except DocumentSecurityError as exc:
+                self.audit.record(
+                    organization_id=organization_id,
+                    actor_user_id=actor_user_id,
+                    action="candidate.resume_structure_rejected",
+                    resource_type="candidate",
+                    resource_id=str(cand.id),
+                    metadata={"extension": ext, "reason": str(exc)[:200]},
+                )
+                self.db.commit()
+                raise ValidationAppError(f"Upload rejected by document validator: {exc}") from exc
+
+            parsed = parse_resume_text(
+                doc_res.text, self.taxonomy, requires_ocr=doc_res.requires_ocr
             )
-            self.db.commit()
-            raise ValidationAppError(f"Upload rejected by security scanner: {scan_reason}")
 
-        raw_text = extract_text_from_bytes(content, ext)
-        parsed = parse_resume_text(raw_text, self.taxonomy)
-
-        # Persist file using opaque UUID path (prevents path traversal)
-        org_upload_dir = self.settings.upload_storage_dir / str(organization_id)
-        org_upload_dir.mkdir(parents=True, exist_ok=True)
-        stored_path = org_upload_dir / f"{cand.id}_{uuid.uuid4().hex[:8]}{ext}"
-        stored_path.write_bytes(content)
+            # Persist approved file using opaque UUID path (prevents path traversal)
+            org_upload_dir = self.settings.upload_storage_dir / str(organization_id)
+            org_upload_dir.mkdir(parents=True, exist_ok=True)
+            stored_path = org_upload_dir / f"{cand.id}_{uuid.uuid4().hex[:8]}{ext}"
+            stored_path.write_bytes(content)
+        finally:
+            if quarantine_path is not None:
+                quarantine_path.unlink(missing_ok=True)
 
         cand.resume_filename = safe_name[:255]
         cand.resume_storage_path = str(stored_path)
@@ -256,6 +341,9 @@ class CandidateService:
             "estimated_years_experience": parsed.estimated_years_experience,
             "extracted_skills_count": len(parsed.extracted_skills),
             "prompt_injection_flags": parsed.prompt_injection_flags,
+            "requires_ocr": parsed.requires_ocr,
+            "page_count": doc_res.page_count,
+            "scanner": scan_res.scanner_name,
         }
 
         existing_norms = {sk.normalized_name for sk in cand.skills}
@@ -287,6 +375,8 @@ class CandidateService:
             metadata={
                 "extension": ext,
                 "size_bytes": len(content),
+                "scanner": scan_res.scanner_name,
+                "requires_ocr": parsed.requires_ocr,
                 "extracted_skills": len(parsed.extracted_skills),
                 "added_skills": added_skills,
                 "prompt_injection_detected": len(parsed.prompt_injection_flags) > 0,
@@ -294,18 +384,18 @@ class CandidateService:
         )
         self.db.commit()
 
+        warnings = list(doc_res.warnings)
+        if parsed.prompt_injection_flags:
+            warnings.append("Suspicious instruction-override pattern filtered from uploaded document.")
+
         return ResumeUploadResponse(
             candidate_id=cand.id,
             filename=safe_name,
             extracted_skills_count=len(parsed.extracted_skills),
             estimated_years_experience=parsed.estimated_years_experience,
             detected_education=parsed.detected_education,
-            security_warnings=[
-                "Suspicious instruction-override pattern filtered from uploaded document."
-            ]
-            if parsed.prompt_injection_flags
-            else [],
-            status="parsed",
+            security_warnings=warnings,
+            status="requires_ocr" if parsed.requires_ocr else "parsed",
         )
 
     def anonymize_or_delete(
@@ -325,14 +415,50 @@ class CandidateService:
             self.db.delete(cand)
             action = "candidate.hard_delete"
         else:
+            # Complete PII scrubbing across Candidate, child Experience/Education, and MatchingResult explanations (F-11)
             cand.full_name = f"Anonymized Candidate {str(cand.id)[:8]}"
             cand.email = None
             cand.phone = None
+            cand.location = None
+            cand.headline = None
+            cand.current_role = None
+            cand.summary = ""
             cand.raw_resume_text = None
             cand.resume_filename = None
             cand.resume_storage_path = None
+            cand.certifications_json = []
+            cand.parsed_metadata_json = {"anonymized": True}
             cand.is_anonymized = True
             cand.version += 1
+
+            self.db.execute(
+                delete(CandidateExperience).where(
+                    CandidateExperience.candidate_id == cand.id,
+                    CandidateExperience.organization_id == organization_id,
+                )
+            )
+            self.db.execute(
+                delete(CandidateEducation).where(
+                    CandidateEducation.candidate_id == cand.id,
+                    CandidateEducation.organization_id == organization_id,
+                )
+            )
+
+            match_rows = list(
+                self.db.scalars(
+                    select(MatchingResult).where(
+                        MatchingResult.candidate_id == cand.id,
+                        MatchingResult.organization_id == organization_id,
+                    )
+                ).all()
+            )
+            for mr in match_rows:
+                mr.explanation_json = {
+                    "anonymized": True,
+                    "raw_cosine_similarity": (mr.explanation_json or {}).get("raw_cosine_similarity"),
+                    "calibrated_confidence": (mr.explanation_json or {}).get("calibrated_confidence"),
+                }
+
             action = "candidate.anonymize"
 
         self.audit.record(
@@ -442,6 +568,7 @@ class JobService:
         payload: JobUpdate,
     ) -> Job:
         job = self.get(organization_id, job_id)
+        expected_version = payload.expected_version if payload.expected_version is not None else job.version
         if payload.expected_version is not None and payload.expected_version != job.version:
             raise ConflictError(
                 f"Concurrent modification detected: expected version {payload.expected_version}, "
@@ -453,10 +580,29 @@ class JobService:
             data["description"], _ = sanitize_untrusted_text(data["description"])
         if "responsibilities" in data and data["responsibilities"] is not None:
             data["responsibilities"], _ = sanitize_untrusted_text(data["responsibilities"])
-        for field, value in data.items():
-            setattr(job, field, value)
+
+        # Atomic conditional UPDATE prevents lost updates under PostgreSQL READ COMMITTED (F-05)
+        new_version = expected_version + 1
+        upd = cast(
+            CursorResult[Any],
+            self.db.execute(
+                update(Job)
+                .where(
+                    Job.id == job.id,
+                    Job.organization_id == organization_id,
+                    Job.version == expected_version,
+                )
+                .values(version=new_version, **data)
+            ),
+        )
+        if (upd.rowcount or 0) != 1:
+            self.db.rollback()
+            raise ConflictError(
+                f"Concurrent modification detected: expected version {expected_version} is stale."
+            )
 
         if payload.requirements is not None:
+            self.db.refresh(job)
             job.requirements.clear()
             self.db.flush()
             seen: set[str] = set()
@@ -478,14 +624,13 @@ class JobService:
                     )
                 )
 
-        job.version += 1
         self.audit.record(
             organization_id=organization_id,
             actor_user_id=actor_user_id,
             action="job.update",
             resource_type="job",
             resource_id=str(job.id),
-            metadata={"new_version": job.version},
+            metadata={"new_version": new_version},
         )
         self.db.commit()
         return self.get(organization_id, job_id)

@@ -5,12 +5,15 @@ from __future__ import annotations
 import hashlib
 import hmac
 import secrets
+import socket
+import struct
 import threading
 import time
 from collections import defaultdict, deque
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 import jwt
 from argon2 import PasswordHasher
@@ -320,18 +323,129 @@ class SlidingWindowRateLimiter:
             self._buckets.clear()
 
 
+@dataclass(frozen=True)
+class ScanResult:
+    clean: bool
+    status: Literal["clean", "infected", "unavailable"]
+    reason: str
+    scanner_name: str
+
+
+class ClamAVScanner:
+    """Native clamd TCP INSTREAM protocol scanner client (F-11)."""
+
+    _CHUNK_SIZE = 8192
+
+    def __init__(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 3310,
+        timeout_seconds: float = 10.0,
+    ) -> None:
+        self.host = host
+        self.port = int(port)
+        self.timeout_seconds = float(timeout_seconds)
+
+    def scan_bytes(self, content: bytes, filename: str) -> ScanResult:
+        try:
+            with socket.create_connection((self.host, self.port), timeout=self.timeout_seconds) as sock:
+                sock.settimeout(self.timeout_seconds)
+                sock.sendall(b"zINSTREAM\x00")
+                offset = 0
+                total = len(content)
+                while offset < total:
+                    chunk = content[offset : offset + self._CHUNK_SIZE]
+                    sock.sendall(struct.pack("!I", len(chunk)))
+                    sock.sendall(chunk)
+                    offset += len(chunk)
+                sock.sendall(b"\x00\x00\x00\x00")
+
+                response_chunks: list[bytes] = []
+                while True:
+                    data = sock.recv(4096)
+                    if not data:
+                        break
+                    response_chunks.append(data)
+                    if b"\x00" in data or b"\n" in data:
+                        break
+
+                reply = b"".join(response_chunks).replace(b"\x00", b"").decode("utf-8", errors="replace").strip()
+        except OSError as exc:
+            return ScanResult(
+                clean=False,
+                status="unavailable",
+                reason=f"ClamAV scanner unreachable ({type(exc).__name__}).",
+                scanner_name="clamd",
+            )
+
+        if reply.endswith("OK"):
+            return ScanResult(clean=True, status="clean", reason="clean", scanner_name="clamd")
+        if "FOUND" in reply:
+            return ScanResult(
+                clean=False,
+                status="infected",
+                reason=f"Malware detected by ClamAV ({reply[:160]}).",
+                scanner_name="clamd",
+            )
+        return ScanResult(
+            clean=False,
+            status="unavailable",
+            reason=f"Unexpected ClamAV response for '{filename}': {reply[:160]}",
+            scanner_name="clamd",
+        )
+
+
 class MalwareScanner:
-    """Pluggable interface for scanning uploaded candidate files (e.g. ClamAV / ICAP)."""
+    """Upload malware scanner with ClamAV/clamd integration and fail-closed production mode (F-11)."""
 
     _EICAR_SIGNATURE = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
 
-    def scan_bytes(self, content: bytes, filename: str) -> tuple[bool, str]:
-        """Return (is_clean, reason). Rejects EICAR test signatures and embedded executables."""
+    def __init__(
+        self,
+        *,
+        clamav_enabled: bool = False,
+        clamav_host: str = "127.0.0.1",
+        clamav_port: int = 3310,
+        clamav_timeout_seconds: float = 10.0,
+        fail_closed: bool = False,
+    ) -> None:
+        self.clamav_enabled = clamav_enabled or fail_closed
+        self.fail_closed = fail_closed
+        self._clamav = ClamAVScanner(
+            host=clamav_host, port=clamav_port, timeout_seconds=clamav_timeout_seconds
+        )
+
+    def scan_detailed(self, content: bytes, filename: str) -> ScanResult:
+        """Scan bytes via ClamAV when enabled/production, or isolated dev signature checks in dev/test."""
+        if self.clamav_enabled:
+            return self._clamav.scan_bytes(content, filename)
+
+        # Isolated local development/test fallback (explicitly NOT a production AV engine)
         if self._EICAR_SIGNATURE in content:
-            return False, "Malware signature detected (EICAR test pattern)."
+            return ScanResult(
+                clean=False,
+                status="infected",
+                reason="Malware signature detected (EICAR test pattern).",
+                scanner_name="dev_signature_fallback",
+            )
         if content.startswith(b"MZ") or content.startswith(b"\x7fELF"):
-            return False, f"Executable binary payload rejected for file '{filename}'."
-        return True, "clean"
+            return ScanResult(
+                clean=False,
+                status="infected",
+                reason=f"Executable binary payload rejected for file '{filename}'.",
+                scanner_name="dev_signature_fallback",
+            )
+        return ScanResult(
+            clean=True,
+            status="clean",
+            reason="clean",
+            scanner_name="dev_signature_fallback",
+        )
+
+    def scan_bytes(self, content: bytes, filename: str) -> tuple[bool, str]:
+        """Backward-compatible wrapper returning (is_clean, reason)."""
+        res = self.scan_detailed(content, filename)
+        return res.clean, res.reason
 
 
 def validate_upload_magic_bytes(content: bytes, extension: str) -> bool:
