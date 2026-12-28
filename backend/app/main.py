@@ -88,11 +88,14 @@ def create_app(
             rl.close()
         logger.info("Application shutdown complete")
 
+    # STG-SEC-01: Disable interactive Swagger/ReDoc and OpenAPI schema in production
+    is_prod = cfg.app_env == "production"
     app = FastAPI(
         title=cfg.app_name,
         version=cfg.app_version,
-        docs_url="/docs",
-        redoc_url="/redoc",
+        docs_url=None if is_prod else "/docs",
+        redoc_url=None if is_prod else "/redoc",
+        openapi_url=None if is_prod else "/openapi.json",
         lifespan=lifespan,
     )
 
@@ -119,6 +122,19 @@ def create_app(
         allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "X-Request-ID"],
     )
 
+    def _apply_security_headers(resp: Response, req_id: str, path: str) -> None:
+        resp.headers["X-Request-ID"] = req_id
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["X-Frame-Options"] = "DENY"
+        resp.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        resp.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+        # Allow Swagger/ReDoc assets in non-production docs routes; enforce strict CSP on all API routes
+        if is_prod or path not in ("/docs", "/redoc"):
+            resp.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
+        resp.headers["Cache-Control"] = "no-store"
+        if cfg.enable_hsts:
+            resp.headers["Strict-Transport-Security"] = f"max-age={cfg.hsts_max_age_seconds}"
+
     @app.middleware("http")
     async def observability_and_security_middleware(request: Request, call_next: Any) -> Response:
         req_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
@@ -141,11 +157,12 @@ def create_app(
             except AppError as exc:
                 request_id_ctx.reset(tok_req)
                 tenant_id_ctx.reset(tok_ten)
-                return JSONResponse(
+                err_resp = JSONResponse(
                     status_code=exc.status_code,
                     content={"error": {"code": exc.code, "message": exc.message, "details": exc.details}},
-                    headers={"X-Request-ID": req_id},
                 )
+                _apply_security_headers(err_resp, req_id, request.url.path)
+                return err_resp
 
         try:
             response: Response = await call_next(request)
@@ -154,13 +171,7 @@ def create_app(
             request_id_ctx.reset(tok_req)
             tenant_id_ctx.reset(tok_ten)
 
-        # Security headers
-        response.headers["X-Request-ID"] = req_id
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
-        response.headers["Cache-Control"] = "no-store"
+        _apply_security_headers(response, req_id, request.url.path)
 
         if cfg.enable_metrics:
             route = request.scope.get("route")
