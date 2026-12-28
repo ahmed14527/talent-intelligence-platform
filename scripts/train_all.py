@@ -20,11 +20,12 @@ CONFIGS = [
 
 def main() -> None:
     t_start = time.perf_counter()
-    data_dir = Path("data/processed/synthetic_v1")
+    data_dir = Path("data/processed/synthetic_v2_candidate_disjoint")
     bundle, report = run_data_pipeline(
         data_dir,
         adapter=SyntheticTalentAdapter(num_candidates=320, num_jobs=90, candidates_per_job=16, seed=42),
         seed=42,
+        split_strategy="candidate_disjoint",
     )
     summary: dict = {
         "dataset": {

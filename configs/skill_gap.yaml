@@ -1,13 +1,15 @@
 model_type: skill_gap
-version: v1
-stage: staging
-promote_to_production: true
-allow_overwrite_non_prod: true
+version: v2
+stage: experimental
+promote_to_production: false
+allow_overwrite_non_prod: false
 seed: 42
 registry_dir: ./models_store
 
 data:
-  processed_dir: ./data/processed/synthetic_v1
+  processed_dir: ./data/processed/synthetic_v2_candidate_disjoint
+  split_strategy: candidate_disjoint
+  split_ratios: [0.70, 0.15, 0.15]
   seed: 42
   num_candidates: 320
   num_jobs: 90
