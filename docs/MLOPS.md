@@ -1,34 +1,36 @@
 # MLOps, Experiment Tracking, Versioning & Drift Monitoring
 
-## 1. Experiment Tracking (MLflow)
-Every run executed via `ml.training.train` logs to MLflow (`MLFLOW_TRACKING_URI`, defaulting to `file:./mlruns` locally or `http://mlflow:5000` in Docker Compose):
-- Hyperparameters, random seed, `dataset_version`, and `data_origin` tag
-- Per-epoch training loss and validation metrics
-- Held-out test evaluation metrics (and Classical GBDT baseline metrics for Model B)
-- Model artifacts, tokenizer JSON, `training_history.json`, and `metrics.json`
+## 1. Experiment Tracking (MLflow — F-09 Hardened)
+Every training run executed via `ml.training.train` logs to MLflow (`MLFLOW_TRACKING_URI`, defaulting to `file:./mlruns` locally or `http://mlflow:5000` in Docker Compose):
+- **Cross-Platform URI Normalization (`normalize_mlflow_tracking_uri`)**: Uses `urllib.parse.urlparse` + `urllib.request.url2pathname` to prevent Windows `WinError 161` on `file:///D:/...` URIs across sequential training runs.
+- **Fail-Fast & Observable Failures**: Bounds `MLFLOW_HTTP_REQUEST_TIMEOUT=10` and `MLFLOW_HTTP_REQUEST_MAX_RETRIES=1`, ends stale active runs before starting a new run, and records `tracking_status` (`logged` / `failed` / `disabled`) and `last_error` with warning logs rather than silently swallowing exceptions.
+- Logs hyperparameters, random seed, `dataset_version`, `data_origin`, `split_strategy`, `feature_contract_version`, per-epoch metrics, held-out test metrics, and artifacts.
 
 ## 2. Dataset & Pipeline Versioning (DVC)
 `dvc.yaml` defines the reproducible DAG:
 `prepare_dataset` → `train_matching`, `train_ranking`, `train_skill_gap`, `train_career_path`.
-Dataset metadata (`dataset_metadata.json`) records source, license, collection date, label definition, known limitations, record counts, and deterministic SHA-256 checksums.
+Dataset metadata (`dataset_metadata.json`) and versioned split manifests record `data_origin`, source, license, split invariants (candidate-disjoint, job-disjoint, strict cold-start), and deterministic SHA-256 fingerprints.
 
-## 3. Immutable Model Registry (`ml/registry/store.py`)
+## 3. Canonical Feature Contract (Model B — F-08)
+`ml/features/ranking_contract.py` defines `ranking_feature_contract:v2` (schema SHA-256 `07acf82857c11cf8fb7ca42ec60499a088e35cbfd591cce2ad14453336944cdc`):
+- **Training**: Generates K-fold out-of-fold (OOF) Model A similarity & Platt-calibrated confidence on `train` pairs (preventing train overfitting leakage) and exact registered `matching:v2` inference on `val` and `test` splits.
+- **Serving**: `InferenceEngine.rank_candidates()` invokes `extract_canonical_ranking_features()` using exact `raw_similarity_score` and `raw_calibrated_confidence` from `matching:v2` and validates feature shapes/finiteness/contract version before Model B scoring.
+
+## 4. Immutable Model Registry & Fail-Closed Governance (`ml/registry/store.py`)
 - Artifacts are stored under `models_store/<model_name>/<version>/` alongside `manifest.json`.
 - **Overwrite Guard**: Attempting to overwrite a `production` version raises `RegistryError`.
+- **Synthetic Production Gate (F-03)**: Models with `data_origin="synthetic"` or missing real-data / leakage / feature-contract gates cannot be promoted to `production` and remain `experimental`.
+- **Platform Promotion Authorization (F-01)**: `POST /api/v1/ml/models/promote` requires `User.is_platform_admin` + `PlatformPermission.PLATFORM_MODEL_PROMOTE` at both API and service layers and writes an audit event.
 - **Integrity Guard**: `InferenceEngine` recomputes the SHA-256 digest of `model.pt` before loading weights; tampered artifacts are rejected immediately.
-- **Promotion**: Staging models can be promoted to `production` via CLI (`ml.training.export --promote`) or RBAC-protected API (`POST /api/v1/ml/models/promote`), automatically archiving the previous production version and writing an audit event.
 
-## 4. Distribution Drift Monitoring (`ml/monitoring/drift.py`)
-Tracks:
-- **Prediction Score Drift**: Population Stability Index (PSI), two-sample Kolmogorov-Smirnov (KS) statistic & p-value, and Wasserstein distance comparing live `InferenceLog` scores against the model's held-out test reference distribution.
-- **Input Feature Drift**: Per-feature PSI / KS / Wasserstein.
-- **Embedding Representation Drift**: Cosine distance (`1 - cos_sim`) between reference and live embedding centroids.
-- **Thresholds**:
-  - `healthy`: PSI < 0.10, embedding shift < 0.08
-  - `warning`: 0.10 ≤ PSI < 0.25 or 0.08 ≤ embedding shift < 0.20
-  - `critical`: PSI ≥ 0.25 or embedding shift ≥ 0.20 (fires Prometheus alert `PredictionDistributionDriftCritical`)
+## 5. Standalone Remote Inference Architecture (F-10)
+- `INFERENCE_MODE=remote` routes Backend API and Celery workers over bounded HTTP pools (`ml/inference/client.py`) to `ml/inference/server.py` (`uvicorn ml.inference.server:app --port 8001`).
+- Every `/v1/*` request carries a short-lived HS256 service JWT (`iss=tip-backend`, `aud=tip-ml-inference`, `scope=ml:infer`). No silent fallback to local weights occurs when remote mode is selected.
 
-## 5. Observability Stack
+## 6. Distribution Drift Monitoring (`ml/monitoring/drift.py`)
+Tracks PSI, two-sample KS statistic & p-value, Wasserstein distance, and embedding centroid cosine shift (`healthy`, `warning`, `critical` thresholds wired to Prometheus alert `PredictionDistributionDriftCritical`).
+
+## 7. Observability Stack
 - **Prometheus** scrapes `/metrics` every 15s (`infrastructure/prometheus/prometheus.yml`) and evaluates `alerts.yml`.
-- **Grafana** ships with a provisioned dashboard (`infrastructure/grafana/dashboards/talent-intelligence.json`) visualizing RPS, API P50/P95/P99 latency, per-model ML inference latency, and PSI drift gauges.
+- **Grafana** ships with a provisioned dashboard (`infrastructure/grafana/dashboards/talent-intelligence.json`).
 - **OpenTelemetry** FastAPI instrumentation is toggled via `OTEL_ENABLED=true`.

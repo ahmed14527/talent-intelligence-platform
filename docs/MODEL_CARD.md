@@ -1,6 +1,6 @@
 # Model Cards — Talent Intelligence Platform
 
-> **CRITICAL GOVERNANCE NOTICE (F-03 REMEDIATION):** All `v1` and `v2` models registered in `models_store/` were trained and evaluated exclusively on synthetic benchmark data (`data_origin="synthetic"`). **ZERO models are currently eligible for or deployed to `production`.** All models remain in `stage="experimental"` under fail-closed registry governance. Metrics below validate neural architecture convergence, calibration isolation, and pipeline reproducibility on synthetic benchmarks — **they do NOT demonstrate real-world hiring accuracy, demographic fairness, or employment probability.**
+> **CRITICAL GOVERNANCE NOTICE (F-03 / F-08 REMEDIATION):** All `v1`, `v2`, and `v3` models registered in `models_store/` were trained and evaluated exclusively on synthetic benchmark data (`data_origin="synthetic"`). **ZERO models are currently eligible for or deployed to `production`.** All models remain in `stage="experimental"` under fail-closed registry governance. Metrics below validate neural architecture convergence, calibration isolation, feature-contract parity, and pipeline reproducibility on synthetic benchmarks — **they do NOT demonstrate real-world hiring accuracy, demographic fairness, or employment probability.**
 
 ---
 
@@ -26,19 +26,22 @@
 
 ---
 
-## Model B: Candidate Learning-to-Rank (`ranking:v2`)
-- **Lifecycle Stage:** `experimental` (production gate **CLOSED** — `data_origin="synthetic"` AND `governance.feature_contract_compatible=False` due to unresolved **Audit F-08** training-serving feature skew).
-- **Architecture:** `CandidateRankerNet` residual-gated MLP (`[64, 32]`) trained with ListNet listwise loss over 10 features + classical `GradientBoostingRegressor` baseline (`seed=42`).
-- **Artifact Provenance:** Run ID `ranking-v2-45a37e5b`, Checkpoint SHA-256 `8b1093319c7be525b1129b1c22d4652fd53e75ee20965b194718d8190a5b998b`, `split_strategy="candidate_disjoint"` (44 evaluable test job groups; 21 excluded `< 2` candidates; 19 excluded `0` positives).
-- **Deployment Restriction:** **Offline research / synthetic benchmark ONLY.** Model B trains on a multi-hot skill cosine proxy for features `[0..1]` while online serving supplies Model A embeddings/confidence (F-08). Additionally, features `[2..7]` directly mirror the synthetic rubric generator formula, causing inflated synthetic NDCG (`> 0.99`).
+## Model B: Candidate Learning-to-Rank (`ranking:v3` — F-08 Parity Remediated)
+- **Lifecycle Stage:** `experimental` (production gate **CLOSED** — `data_origin="synthetic"` under F-03 synthetic gate; `governance.feature_contract_compatible=True` after F-08 remediation).
+- **Architecture:** `CandidateRankerNet` residual-gated MLP (`[64, 32]`) trained with ListNet listwise loss over 10 canonical features (`ranking_feature_contract:v2`, schema SHA-256 `07acf82857c11cf8fb7ca42ec60499a088e35cbfd591cce2ad14453336944cdc`) + classical `GradientBoostingRegressor` baseline (`seed=42`).
+- **Feature-Contract Parity (F-08):** Training computes 3-fold out-of-fold (OOF) Model A similarity & Platt-calibrated confidence on the train split and exact registered `matching:v2` inference on validation/test splits — matching online serving (`InferenceEngine.rank_candidates()`) identically (`sim_mae = 0.0`, `conf_mae = 0.0`).
+- **Artifact Provenance (`ranking:v3`):** Run ID `ranking-v3-abc26194`, MLflow Run ID `88d4fd21df004ded8d9bb22cd315fef3`, Checkpoint SHA-256 `825ed90e14f13533d5666132279212c44f8452b94f561836b298c73958f85ccd`, `split_strategy="candidate_disjoint"` (44 evaluable test job groups; 21 excluded `< 2` candidates; 19 excluded `0` positives; early-stopped at epoch 14, best epoch 4).
+- **Historical `ranking:v2` (Deprecated / Preserved):** Retained immutably in `models_store/ranking/v2` with `feature_contract_compatible=False` (trained on multi-hot cosine proxy prior to F-08).
+- **Deployment Restriction:** **Synthetic benchmark ONLY.** Features `[2..7]` remain correlated with the synthetic rubric generator formula, explaining high synthetic NDCG (`> 0.99`); real-world recruiter ranking validation is still required before production eligibility.
 
 ### Verified Metrics (`data_origin="synthetic"`)
-| Metric | Historical `v1` (Leaked) | `v2` Candidate-Disjoint (44 groups) | Job-Disjoint (13 groups) | Strict Cold-Start (6 groups) |
+| Metric | Historical `v1` (Leaked) | `v2` Proxy Features (Skewed) | **`v3` OOF + `matching:v2` Parity (44 groups)** | Classical GBDT on `v3` Features |
 | :--- | :---: | :---: | :---: | :---: |
-| PyTorch NDCG@5 | 0.9967 | **0.9959** | 0.9942 | **0.9919** |
-| PyTorch NDCG@10 | 0.9957 | **0.9959** | 0.9979 | **0.9919** |
-| Classical GBDT NDCG@5 | 0.9989 | **0.9964** | 0.9787 | **0.9919** |
-| PyTorch MRR / MAP | 1.0000 / 1.0000 | **1.0000 / 1.0000** | 1.0000 / 1.0000 | **1.0000 / 0.9722** |
+| NDCG@5 | 0.9967 | 0.9959 | **0.9952** | 0.9964 |
+| NDCG@10 | 0.9957 | 0.9959 | **0.9952** | 0.9964 |
+| MRR | 1.0000 | 1.0000 | **1.0000** | 1.0000 |
+| MAP | 1.0000 | 1.0000 | **0.9962** | 1.0000 |
+| Precision@5 / Recall@5 | — | — | **0.5061 / 1.0000** | 0.5061 / 1.0000 |
 
 ---
 

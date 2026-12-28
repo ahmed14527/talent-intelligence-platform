@@ -1,6 +1,6 @@
 # Performance & Load Benchmarks
 
-All metrics below were **actually measured** on the local development host using `scripts/benchmark_inference.py` (`artifacts/benchmark_results.json`). No numbers are estimated or fabricated.
+All metrics below were **actually measured** on the local development host. No numbers are estimated or fabricated.
 
 ## 1. Benchmark Hardware & Runtime Specifications
 | Component | Measured Specification |
@@ -8,11 +8,24 @@ All metrics below were **actually measured** on the local development host using
 | **OS / Platform** | Windows 11 (`Windows-11-10.0.26300-SP0`) |
 | **CPU** | 12 logical cores (Intel64 Family 6 Model 154) |
 | **GPU Present on Host** | NVIDIA GeForce GTX 1650 (4 GB VRAM, Driver 581.83) |
-| **PyTorch Runtime Used** | `torch 2.16.0+cpu` (CPU execution — see ADR-005 for disk-space rationale) |
+| **PyTorch Runtime Used** | `torch 2.16.0+cpu` (CPU execution) |
 | **Python** | `3.12.10` |
-| **Database (API Bench)** | Local SQLite (note: PostgreSQL 16 connection-pooled throughput will differ under high write concurrency) |
 
-## 2. Measured Inference & API Latency / Throughput Results
+## 2. Live Two-Process Remote Inference Benchmark (`INFERENCE_MODE=remote`, F-10 / F-08)
+Measured via `scripts/verify_remote_inference_live_bench.py` (`artifacts/live_remote_inference_benchmark.json`) across two independent live OS processes (`uvicorn ml.inference.server:app --port 18001` and `uvicorn backend.app.main:app --port 18000`) communicating over real loopback TCP with HS256 service-to-service JWT authentication and serving `matching:v2`, `ranking:v3` (`ranking_feature_contract:v2`), `skill_gap:v2`, and `career_path:v2`:
+
+| Scenario | Requests | Concurrency | Mean (ms) | P50 (ms) | P95 (ms) | P99 (ms) | Throughput (RPS) | Errors |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Cold Start: `ml-inference` (`/ready`, 4 models loaded)** | 1 | 1 | 12,926.75 | — | — | — | — | 0 |
+| **Cold Start: `backend` (`/ready`, remote probe)** | 1 | 1 | 14,596.58 | — | — | — | — | 0 |
+| **Backend → Remote Single Match (`POST /api/v1/matching/score`)** | 20 | 1 | 33.67 | **33.45** | **41.98** | 47.76 | **29.70** | **0** |
+| **Backend → Remote Ranking (`POST /api/v1/ranking/jobs/{id}`, 3 cands, `ranking:v3`)** | 15 | 1 | 40.09 | **37.31** | **46.74** | 75.96 | **24.94** | **0** |
+| **Direct Authenticated `ml-inference` (`/v1/match/batch`, 8 threads)** | 40 | 8 | 19.35 | **13.05** | **41.96** | 53.98 | 6.85* | **0** |
+
+*\*Direct concurrent probe opened a fresh `httpx.Client` per worker call (including TCP handshake); persistent connection pools (`RemoteInferenceClient` uses `max_keepalive_connections=16`) achieve higher aggregate throughput.*
+
+## 3. Baseline Local In-Process PyTorch Inference Benchmark (`artifacts/benchmark_results.json`)
+Measured via `scripts/benchmark_inference.py` on the same workstation:
 
 | Scenario | Samples | Mean (ms) | P50 (ms) | P95 (ms) | P99 (ms) | Throughput (RPS) | Errors |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -23,31 +36,20 @@ All metrics below were **actually measured** on the local development host using
 | **Model B: Rank 32 Candidates (Model A + B + attributions)** | 15 | 7.28 | 6.31 | 12.15 | 18.22 | **137.46** | 0 |
 | **Model C: Skill Gap Analysis (single)** | 40 | 1.01 | 0.98 | 1.27 | 1.37 | **989.02** | 0 |
 | **Model D: Career Path Recommendation (single)** | 40 | 1.02 | 0.96 | 1.30 | 2.09 | **981.27** | 0 |
-| **FastAPI `POST /api/v1/matching/score` (4 concurrent threads)** | 40 | 80.25 | 70.06 | 159.71 | 168.99 | 12.46 | **0** |
+| **FastAPI `POST /api/v1/matching/score` (4 concurrent threads, SQLite)** | 40 | 80.25 | 70.06 | 159.71 | 168.99 | 12.46 | **0** |
 
 ### Memory Footprint (RSS)
 - Before loading models: **327.1 MB**
 - After loading & warming all 4 PyTorch models: **338.1 MB** (**+11.0 MB delta**)
 - Peak after full benchmark suite: **364.2 MB**
 
-## 3. Configurable Service Level Objectives (SLOs)
-| Operation | Target P95 SLO | Current CPU Status |
+## 4. Configurable Service Level Objectives (SLOs)
+| Operation | Target P95 SLO | Measured Status |
 | :--- | :---: | :---: |
-| Single Match Inference (cached) | < 25 ms | Pass (1.56 ms) |
-| Single Match Inference (uncached) | < 150 ms | Pass (116.81 ms) |
-| Batch-32 Match Inference | < 200 ms | Pass (77.08 ms) |
-| Rank 32 Candidates | < 100 ms | Pass (12.15 ms) |
-| End-to-End API `/api/v1/matching/score` | < 500 ms | Pass (159.71 ms) |
-
-## 4. Running Benchmarks & Locust Load Tests
-```bash
-# Reproduce local Python inference & API benchmark
-python scripts/benchmark_inference.py
-
-# Run Locust distributed/concurrent load test against running API server
-locust -f scripts/locustfile.py --host http://localhost:8000 --users 20 --spawn-rate 4 --run-time 60s --headless
-```
+| Single Match Inference (cached, local) | < 25 ms | Pass (1.56 ms) |
+| Direct Authenticated Remote Match (`ml-inference`, c=8) | < 150 ms | Pass (41.96 ms) |
+| End-to-End Backend → Remote Single Match | < 500 ms | Pass (41.98 ms) |
+| End-to-End Backend → Remote Ranking (3 candidates, `ranking:v3`) | < 500 ms | Pass (46.74 ms) |
 
 ## 5. Known Benchmark Limitations
-- Benchmarks ran on CPU (`torch 2.16.0+cpu`) with SQLite; multi-worker PostgreSQL + Redis + GPU (`Dockerfile.gpu`) throughput should be re-measured in staging before setting production autoscaling thresholds.
-- Uncached single-match P99 (235.75 ms) reflects transient OS/CPU scheduling spikes on a single Windows workstation; dedicated Linux containers with `OMP_NUM_THREADS` tuning reduce tail jitter.
+- Remote-inference end-to-end API benchmark used SQLite for the API DB (so sequential requests avoided SQLite's single-writer lock); multi-worker PostgreSQL 16 + Redis 7 + Nginx throughput and CUDA GPU inference (`Dockerfile.gpu`) must be benchmarked in a Linux staging cluster with sufficient disk capacity before setting production autoscaling thresholds.
