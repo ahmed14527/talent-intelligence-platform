@@ -10,9 +10,10 @@ Includes:
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Any
 
 import numpy as np
-from sklearn.metrics import average_precision_score, f1_score, roc_auc_score
+from sklearn.metrics import average_precision_score, f1_score, precision_score, recall_score, roc_auc_score
 
 
 def dcg_at_k(relevances: Sequence[float] | np.ndarray, k: int) -> float:
@@ -151,6 +152,8 @@ def evaluate_matching_predictions(
 
     auc = float(roc_auc_score(y_t, sim)) if len(np.unique(y_t)) > 1 else 0.5
     ap = float(average_precision_score(y_t, sim)) if len(np.unique(y_t)) > 1 else 0.0
+    prec = float(precision_score(y_t, preds, zero_division=0))
+    rec = float(recall_score(y_t, preds, zero_division=0))
     f1 = float(f1_score(y_t, preds, zero_division=0))
     acc = float(np.mean(preds == y_t))
     brier = float(np.mean((prob - y_t) ** 2))
@@ -158,6 +161,8 @@ def evaluate_matching_predictions(
     return {
         "roc_auc": round(auc, 4),
         "pr_auc": round(ap, 4),
+        "precision": round(prec, 4),
+        "recall": round(rec, 4),
         "f1": round(f1, 4),
         "accuracy": round(acc, 4),
         "brier_score": round(brier, 4),
@@ -169,28 +174,63 @@ def evaluate_multilabel_predictions(
     y_true: np.ndarray,
     y_prob: np.ndarray,
     threshold: float = 0.5,
-) -> dict[str, float]:
+    *,
+    class_names: Sequence[str] | None = None,
+    top_k_coverage_k: int = 5,
+) -> dict[str, Any]:
     """Evaluate multi-label models (Model C Skill Gap & Model D Career Path)."""
     y_t = np.asarray(y_true, dtype=np.int32)
     y_p = np.asarray(y_prob, dtype=np.float64)
     preds = (y_p >= threshold).astype(np.int32)
 
     micro_f1 = float(f1_score(y_t.ravel(), preds.ravel(), zero_division=0))
-    # Recall@3 and Recall@5 per sample
+    # Macro-F1 across classes with at least one positive support
+    active_f1s: list[float] = []
+    per_class_ap: list[float] = []
+    per_class_summary: dict[str, dict[str, float]] = {}
+
+    for c in range(y_t.shape[1]):
+        support = int(np.sum(y_t[:, c]))
+        c_prec = float(precision_score(y_t[:, c], preds[:, c], zero_division=0))
+        c_rec = float(recall_score(y_t[:, c], preds[:, c], zero_division=0))
+        c_f1 = float(f1_score(y_t[:, c], preds[:, c], zero_division=0))
+        if support > 0:
+            active_f1s.append(c_f1)
+        c_ap: float | None = None
+        if 0 < support < len(y_t):
+            c_ap = float(average_precision_score(y_t[:, c], y_p[:, c]))
+            per_class_ap.append(c_ap)
+        if class_names is not None and c < len(class_names):
+            per_class_summary[class_names[c]] = {
+                "support": float(support),
+                "precision": round(c_prec, 4),
+                "recall": round(c_rec, 4),
+                "f1": round(c_f1, 4),
+                "ap": round(c_ap, 4) if c_ap is not None else 0.0,
+            }
+
+    macro_f1 = float(np.mean(active_f1s)) if active_f1s else 0.0
+    mean_ap = float(np.mean(per_class_ap)) if per_class_ap else 0.0
+
+    # Recall@3, Recall@5, and Top-K catalog coverage per sample
     r3_list, r5_list = [], []
+    covered_classes: set[int] = set()
     for row_t, row_p in zip(y_t, y_p, strict=False):
         r3_list.append(recall_at_k(row_t, row_p, 3))
         r5_list.append(recall_at_k(row_t, row_p, 5))
+        top_idx = np.argsort(-row_p)[:top_k_coverage_k]
+        covered_classes.update(int(i) for i in top_idx)
 
-    per_class_ap = []
-    for c in range(y_t.shape[1]):
-        if np.sum(y_t[:, c]) > 0 and np.sum(y_t[:, c]) < len(y_t):
-            per_class_ap.append(float(average_precision_score(y_t[:, c], y_p[:, c])))
-    mean_ap = float(np.mean(per_class_ap)) if per_class_ap else 0.0
+    top_k_coverage = len(covered_classes) / max(1, y_t.shape[1])
 
-    return {
+    out: dict[str, Any] = {
         "micro_f1": round(micro_f1, 4),
+        "macro_f1": round(macro_f1, 4),
         "mean_ap": round(mean_ap, 4),
         "recall_at_3": round(float(np.mean(r3_list)), 4) if r3_list else 0.0,
         "recall_at_5": round(float(np.mean(r5_list)), 4) if r5_list else 0.0,
+        "top_k_coverage": round(float(top_k_coverage), 4),
     }
+    if per_class_summary:
+        out["per_class_metrics"] = per_class_summary
+    return out
