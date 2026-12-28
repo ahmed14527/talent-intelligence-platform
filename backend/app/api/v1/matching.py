@@ -68,31 +68,26 @@ def score_single(
     engine: InferenceEngine = Depends(get_inference_engine),
 ) -> MatchResultOut:
     svc = IntelligenceService(db, settings, engine)
-    req_hash, cached = svc.check_idempotency(
+    reservation_id, cached = svc.reserve_idempotency(
         auth.organization_id, idempotency_key, "/matching/score", payload.model_dump(mode="json")
     )
     if cached is not None:
         return MatchResultOut.model_validate(cached)
 
-    res = svc.score_single_match(
-        auth.organization_id,
-        auth.user_id,
-        candidate_id=payload.candidate_id,
-        job_id=payload.job_id,
-        model_version=payload.model_version,
-    )
-    out = _serialize_result(res)
-    if idempotency_key:
-        svc.store_idempotency(
+    try:
+        res = svc.score_single_match(
             auth.organization_id,
-            idempotency_key,
-            "/matching/score",
-            req_hash,
-            200,
-            out.model_dump(mode="json"),
+            auth.user_id,
+            candidate_id=payload.candidate_id,
+            job_id=payload.job_id,
+            model_version=payload.model_version,
         )
-        db.commit()
-    return out
+        out = _serialize_result(res)
+        svc.complete_idempotency(reservation_id, 200, out.model_dump(mode="json"))
+        return out
+    except Exception:
+        svc.fail_idempotency(reservation_id)
+        raise
 
 
 @router.post("/batch", response_model=MatchingRequestOut)
@@ -105,32 +100,27 @@ def score_batch(
     engine: InferenceEngine = Depends(get_inference_engine),
 ) -> MatchingRequestOut:
     svc = IntelligenceService(db, settings, engine)
-    req_hash, cached = svc.check_idempotency(
+    reservation_id, cached = svc.reserve_idempotency(
         auth.organization_id, idempotency_key, "/matching/batch", payload.model_dump(mode="json")
     )
     if cached is not None:
         return MatchingRequestOut.model_validate(cached)
 
-    req_row = svc.batch_match(
-        auth.organization_id,
-        auth.user_id,
-        job_id=payload.job_id,
-        candidate_ids=payload.candidate_ids,
-        model_version=payload.model_version,
-        async_execution=payload.async_execution,
-    )
-    out = _serialize_request(req_row)
-    if idempotency_key:
-        svc.store_idempotency(
+    try:
+        req_row = svc.batch_match(
             auth.organization_id,
-            idempotency_key,
-            "/matching/batch",
-            req_hash,
-            200,
-            out.model_dump(mode="json"),
+            auth.user_id,
+            job_id=payload.job_id,
+            candidate_ids=payload.candidate_ids,
+            model_version=payload.model_version,
+            async_execution=payload.async_execution,
         )
-        db.commit()
-    return out
+        out = _serialize_request(req_row)
+        svc.complete_idempotency(reservation_id, 200, out.model_dump(mode="json"))
+        return out
+    except Exception:
+        svc.fail_idempotency(reservation_id)
+        raise
 
 
 @router.get("", response_model=PaginatedResponse[MatchResultOut])

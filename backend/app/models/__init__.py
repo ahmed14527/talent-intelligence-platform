@@ -385,6 +385,11 @@ class MatchingResult(Base):
     matching_request: Mapped[MatchingRequest] = relationship(back_populates="results")
 
     __table_args__ = (
+        UniqueConstraint(
+            "matching_request_id",
+            "candidate_id",
+            name="uq_matching_results_request_candidate",
+        ),
         CheckConstraint(
             "calibrated_confidence >= 0.0 AND calibrated_confidence <= 1.0",
             name="match_conf_unit_interval",
@@ -553,7 +558,10 @@ class IdempotencyKey(Base):
     key: Mapped[str] = mapped_column(String(128), nullable=False)
     endpoint: Mapped[str] = mapped_column(String(160), nullable=False)
     request_hash: Mapped[str] = mapped_column(String(64), nullable=False)
-    response_status: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(24), default="completed", server_default="completed", nullable=False
+    )
+    response_status: Mapped[int] = mapped_column(Integer, default=200, nullable=False)
     response_body_json: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=False
@@ -561,4 +569,8 @@ class IdempotencyKey(Base):
 
     __table_args__ = (
         UniqueConstraint("organization_id", "key", "endpoint", name="uq_idempotency_org_key_ep"),
+        CheckConstraint(
+            "status IN ('processing', 'completed', 'failed')",
+            name="idem_valid_status",
+        ),
     )

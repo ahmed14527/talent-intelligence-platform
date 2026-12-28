@@ -5,8 +5,11 @@ from __future__ import annotations
 import re
 import uuid
 from datetime import UTC, datetime, timedelta
+from typing import Any, cast
 
 from sqlalchemy import select, update
+from sqlalchemy.engine import CursorResult
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend.app.core.config import Settings
@@ -89,7 +92,11 @@ class AuthService:
             last_login_at=datetime.now(UTC),
         )
         self.db.add_all([org, user])
-        self.db.flush()
+        try:
+            self.db.flush()
+        except IntegrityError as exc:
+            self.db.rollback()
+            raise ConflictError("An account with this email already exists.") from exc
 
         membership = Membership(user_id=user.id, organization_id=org.id, role=Role.OWNER.value)
         self.db.add(membership)
@@ -156,11 +163,39 @@ class AuthService:
             raise AuthenticationError("Invalid refresh token.")
 
         now = datetime.now(UTC)
-        # Refresh token reuse detection: revoke entire family immediately
-        if token_row.revoked_at is not None:
+        # Check expiration before atomic consumption
+        expires_at = token_row.expires_at
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=UTC)
+        if token_row.revoked_at is None and expires_at <= now:
             self.db.execute(
                 update(RefreshToken)
-                .where(RefreshToken.family_id == token_row.family_id, RefreshToken.revoked_at.is_(None))
+                .where(RefreshToken.id == token_row.id, RefreshToken.revoked_at.is_(None))
+                .values(revoked_at=now)
+            )
+            self.db.commit()
+            raise AuthenticationError("Refresh token has expired.")
+
+        # Atomic single-use consumption prevents concurrent PostgreSQL READ COMMITTED double-rotation
+        consumed = cast(
+            CursorResult[Any],
+            self.db.execute(
+                update(RefreshToken)
+                .where(
+                    RefreshToken.id == token_row.id,
+                    RefreshToken.revoked_at.is_(None),
+                )
+                .values(revoked_at=now)
+            ),
+        )
+        if (consumed.rowcount or 0) != 1:
+            # Refresh token reuse or concurrent race detected: revoke entire family atomically
+            self.db.execute(
+                update(RefreshToken)
+                .where(
+                    RefreshToken.family_id == token_row.family_id,
+                    RefreshToken.revoked_at.is_(None),
+                )
                 .values(revoked_at=now)
             )
             self.audit.record(
@@ -174,14 +209,6 @@ class AuthService:
             self.db.commit()
             raise AuthenticationError("Refresh token reuse detected. Session family revoked.")
 
-        expires_at = token_row.expires_at
-        if expires_at.tzinfo is None:
-            expires_at = expires_at.replace(tzinfo=UTC)
-        if expires_at <= now:
-            token_row.revoked_at = now
-            self.db.commit()
-            raise AuthenticationError("Refresh token has expired.")
-
         user = self.db.get(User, token_row.user_id)
         org = self.db.get(Organization, token_row.organization_id)
         membership = self.db.scalar(
@@ -192,13 +219,17 @@ class AuthService:
             )
         )
         if user is None or not user.is_active or org is None or not org.is_active or membership is None:
+            self.db.rollback()
             raise AuthenticationError("User or organization membership is no longer active.")
 
         token_pair, new_rt = self._issue_token_pair(
             user=user, organization=org, role=membership.role, family_id=token_row.family_id
         )
-        token_row.revoked_at = now
-        token_row.replaced_by_id = new_rt.id
+        self.db.execute(
+            update(RefreshToken)
+            .where(RefreshToken.id == token_row.id)
+            .values(replaced_by_id=new_rt.id)
+        )
         self.db.commit()
         return token_pair
 
