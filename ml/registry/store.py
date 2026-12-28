@@ -96,14 +96,26 @@ class ModelRegistry:
         tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
         tmp.replace(self.index_path)
 
+    def resolve_artifact_dir(self, record: RegisteredModelRecord) -> Path:
+        """Resolve a model's artifact directory portably across host OS and container mounts."""
+        canonical = (self.root_dir / record.model_name / record.version).resolve()
+        if canonical.exists():
+            return canonical
+        return Path(record.artifact_dir)
+
+    def _hydrate_record(self, raw: dict[str, Any]) -> RegisteredModelRecord:
+        rec = RegisteredModelRecord.from_dict(raw)
+        rec.artifact_dir = str(self.resolve_artifact_dir(rec))
+        return rec
+
     def _write_manifest(self, record: RegisteredModelRecord) -> None:
-        manifest_path = Path(record.artifact_dir) / "manifest.json"
+        manifest_path = self.resolve_artifact_dir(record) / "manifest.json"
         tmp = manifest_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(record.to_dict(), indent=2), encoding="utf-8")
         tmp.replace(manifest_path)
 
     def _read_manifest(self, record: RegisteredModelRecord) -> dict[str, Any]:
-        manifest_path = Path(record.artifact_dir) / "manifest.json"
+        manifest_path = self.resolve_artifact_dir(record) / "manifest.json"
         if not manifest_path.exists():
             raise RegistryError(
                 f"Manifest missing for '{record.model_name}:{record.version}': {manifest_path}"
@@ -437,7 +449,7 @@ class ModelRegistry:
                     ckpt_ok = False
 
                 manifest_stage_before: str | None = None
-                manifest_path = Path(rec.artifact_dir) / "manifest.json"
+                manifest_path = self.resolve_artifact_dir(rec) / "manifest.json"
                 if manifest_path.exists():
                     manifest_stage_before = json.loads(manifest_path.read_text(encoding="utf-8")).get("stage")
 
@@ -508,14 +520,14 @@ class ModelRegistry:
             return None
         if version is not None:
             rec = versions.get(version)
-            return RegisteredModelRecord.from_dict(rec) if rec else None
+            return self._hydrate_record(rec) if rec else None
 
         # Prefer production, then staging, validated, experimental, legacy development
         for target_stage in ("production", "staging", "validated", "experimental", "development"):
             candidates = [r for r in versions.values() if r.get("stage") == target_stage]
             if candidates:
                 candidates.sort(key=lambda r: r.get("registered_at", ""), reverse=True)
-                return RegisteredModelRecord.from_dict(candidates[0])
+                return self._hydrate_record(candidates[0])
         return None
 
     def list_models(self, model_name: str | None = None) -> list[RegisteredModelRecord]:
@@ -525,7 +537,7 @@ class ModelRegistry:
         names = [model_name] if model_name else sorted(models_dict.keys())
         for name in names:
             for rec in models_dict.get(name, {}).values():
-                out.append(RegisteredModelRecord.from_dict(rec))
+                out.append(self._hydrate_record(rec))
         out.sort(key=lambda r: (r.model_name, r.registered_at), reverse=True)
         return out
 
@@ -539,7 +551,8 @@ class ModelRegistry:
         if check_manifest:
             self.verify_manifest_consistency(record)
 
-        ckpt = Path(record.artifact_dir) / record.checkpoint_file
+        art_dir = self.resolve_artifact_dir(record)
+        ckpt = art_dir / record.checkpoint_file
         if not ckpt.exists():
             raise RegistryError(f"Artifact file missing on disk: {ckpt}")
         actual = compute_file_sha256(ckpt)
@@ -549,7 +562,7 @@ class ModelRegistry:
                 f"expected {record.artifact_checksum_sha256}, got {actual}"
             )
 
-        tok_path = Path(record.artifact_dir) / "tokenizer.json"
+        tok_path = art_dir / "tokenizer.json"
         if record.tokenizer_checksum_sha256:
             if not tok_path.exists():
                 raise RegistryError(f"Tokenizer file missing on disk: {tok_path}")
