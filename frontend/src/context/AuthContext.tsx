@@ -1,5 +1,13 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
-import { apiRequest, clearTokens, getAccessToken, getRefreshToken, setTokens } from '../api/client';
+import {
+  AUTH_CHANNEL_NAME,
+  AUTH_EXPIRED_EVENT,
+  apiRequest,
+  clearTokens,
+  getAccessToken,
+  getRefreshToken,
+  setTokens,
+} from '../api/client';
 import type { CurrentUser, TokenPairResponse } from '../types/api';
 
 interface AuthContextValue {
@@ -41,6 +49,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   useEffect(() => {
     void loadMe();
+
+    const onExpired = () => setUser(null);
+    window.addEventListener(AUTH_EXPIRED_EVENT, onExpired);
+
+    let channel: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      channel = new BroadcastChannel(AUTH_CHANNEL_NAME);
+      channel.onmessage = (evt: MessageEvent<{ type?: string }>) => {
+        if (evt.data?.type === 'cleared') {
+          setUser(null);
+        }
+      };
+    }
+
+    return () => {
+      window.removeEventListener(AUTH_EXPIRED_EVENT, onExpired);
+      channel?.close();
+    };
   }, []);
 
   const login = async (email: string, password: string) => {
@@ -72,10 +98,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const refresh = getRefreshToken();
     try {
       if (refresh) {
-        await apiRequest('/auth/logout', {
-          method: 'POST',
-          body: JSON.stringify({ refresh_token: refresh }),
-        });
+        await apiRequest(
+          '/auth/logout',
+          {
+            method: 'POST',
+            body: JSON.stringify({ refresh_token: refresh }),
+          },
+          false
+        );
       }
     } catch {
       // ignore logout error

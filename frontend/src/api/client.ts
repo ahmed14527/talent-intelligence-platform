@@ -4,6 +4,32 @@ const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api/v1';
 
 const ACCESS_KEY = 'tip_access_token';
 const REFRESH_KEY = 'tip_refresh_token';
+const AUTH_EXPIRED_EVENT = 'tip:auth-expired';
+const AUTH_REFRESH_LOCK_NAME = 'tip_auth_token_refresh_lock';
+const AUTH_CHANNEL_NAME = 'tip_auth_refresh';
+
+const NON_REFRESHABLE_AUTH_PATHS = ['/auth/login', '/auth/register', '/auth/refresh', '/auth/logout'];
+
+let inflightRefresh: Promise<boolean> | null = null;
+let authSessionEpoch = 0;
+
+function broadcastAuthEvent(type: 'refreshed' | 'cleared'): void {
+  try {
+    if (typeof BroadcastChannel !== 'undefined') {
+      const ch = new BroadcastChannel(AUTH_CHANNEL_NAME);
+      ch.postMessage({ type });
+      ch.close();
+    }
+  } catch {
+    // Ignore environments without BroadcastChannel support
+  }
+}
+
+function dispatchSessionExpired(): void {
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    window.dispatchEvent(new CustomEvent(AUTH_EXPIRED_EVENT));
+  }
+}
 
 export function getAccessToken(): string | null {
   return localStorage.getItem(ACCESS_KEY);
@@ -19,8 +45,15 @@ export function setTokens(pair: Pick<TokenPairResponse, 'access_token' | 'refres
 }
 
 export function clearTokens(): void {
+  authSessionEpoch += 1;
   localStorage.removeItem(ACCESS_KEY);
   localStorage.removeItem(REFRESH_KEY);
+  broadcastAuthEvent('cleared');
+}
+
+export function __resetRefreshStateForTests(): void {
+  inflightRefresh = null;
+  authSessionEpoch = 0;
 }
 
 export class ApiError extends Error {
@@ -34,25 +67,76 @@ export class ApiError extends Error {
   }
 }
 
-async function tryRefreshToken(): Promise<boolean> {
-  const refresh = getRefreshToken();
-  if (!refresh) return false;
+function isNonRefreshableAuthPath(path: string): boolean {
+  return NON_REFRESHABLE_AUTH_PATHS.some((p) => path === p || path.startsWith(`${p}?`));
+}
+
+async function executeRefreshLocked(initialRefreshToken: string, startEpoch: number): Promise<boolean> {
+  // Re-check storage after acquiring cross-tab lock: another tab may already have rotated the token
+  if (authSessionEpoch !== startEpoch) {
+    return false;
+  }
+  const currentRefresh = getRefreshToken();
+  if (!currentRefresh) {
+    return false;
+  }
+  if (currentRefresh !== initialRefreshToken && getAccessToken()) {
+    // Another tab already completed rotation safely
+    return true;
+  }
+
   try {
     const res = await fetch(`${API_BASE}/auth/refresh`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ refresh_token: refresh }),
+      body: JSON.stringify({ refresh_token: currentRefresh }),
     });
+    // If logout happened while refresh was in flight, never resurrect cleared tokens
+    if (authSessionEpoch !== startEpoch) {
+      return false;
+    }
     if (!res.ok) {
       clearTokens();
+      dispatchSessionExpired();
       return false;
     }
     const pair: TokenPairResponse = await res.json();
+    if (authSessionEpoch !== startEpoch) {
+      return false;
+    }
     setTokens(pair);
+    broadcastAuthEvent('refreshed');
     return true;
   } catch {
     return false;
   }
+}
+
+async function tryRefreshToken(): Promise<boolean> {
+  if (inflightRefresh) {
+    return inflightRefresh;
+  }
+
+  const initialRefresh = getRefreshToken();
+  if (!initialRefresh) {
+    return false;
+  }
+  const startEpoch = authSessionEpoch;
+
+  const runner = async (): Promise<boolean> => {
+    const navLocks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
+    if (navLocks && typeof navLocks.request === 'function') {
+      return navLocks.request(AUTH_REFRESH_LOCK_NAME, async () =>
+        executeRefreshLocked(initialRefresh, startEpoch)
+      );
+    }
+    return executeRefreshLocked(initialRefresh, startEpoch);
+  };
+
+  inflightRefresh = runner().finally(() => {
+    inflightRefresh = null;
+  });
+  return inflightRefresh;
 }
 
 export async function apiRequest<T>(
@@ -71,9 +155,15 @@ export async function apiRequest<T>(
 
   const res = await fetch(`${API_BASE}${path}`, { ...options, headers });
 
-  if (res.status === 401 && retryOnAuth && getRefreshToken()) {
+  if (
+    res.status === 401 &&
+    retryOnAuth &&
+    !isNonRefreshableAuthPath(path) &&
+    getRefreshToken()
+  ) {
     const refreshed = await tryRefreshToken();
     if (refreshed) {
+      // Retry each original request AT MOST ONCE (retryOnAuth = false)
       return apiRequest<T>(path, options, false);
     }
   }
@@ -100,3 +190,5 @@ export async function apiRequest<T>(
   }
   return res.json() as Promise<T>;
 }
+
+export { AUTH_CHANNEL_NAME, AUTH_EXPIRED_EVENT };
