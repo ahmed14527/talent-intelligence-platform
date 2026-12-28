@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
 
 class PaginatedResponse[T](BaseModel):
@@ -39,10 +39,82 @@ class OrganizationUpdate(BaseModel):
 
 
 class MemberInviteRequest(BaseModel):
-    email: str = Field(..., min_length=5, max_length=320)
+    model_config = ConfigDict(extra="forbid")
+
+    email: EmailStr
     full_name: str = Field(..., min_length=2, max_length=200)
     password: str = Field(..., min_length=10, max_length=128)
-    role: str = Field(default="recruiter", pattern="^(owner|admin|recruiter|ml_engineer|viewer)$")
+    role: str = Field(default="recruiter", pattern="^(admin|recruiter|ml_engineer|viewer)$")
+
+
+class InvitationCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    email: EmailStr
+    role: str = Field(default="recruiter", pattern="^(admin|recruiter|ml_engineer|viewer)$")
+    expires_in_hours: int = Field(default=72, ge=1, le=336)
+
+
+class InvitationOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    organization_id: uuid.UUID
+    invited_email: str
+    role: str
+    status: str
+    expires_at: datetime
+    created_at: datetime
+
+
+class InvitationCreatedResponse(BaseModel):
+    id: uuid.UUID
+    organization_id: uuid.UUID
+    invited_email: str
+    role: str
+    status: str
+    expires_at: datetime
+    # Returned only in development/test; omitted (None) in staging/production where tokens
+    # must be delivered out-of-band to the recipient's verified email inbox.
+    invitation_token: str | None = None
+    message: str
+
+
+class InvitationAcceptRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    token: str = Field(..., min_length=20, max_length=256)
+
+
+class InvitationRegisterAcceptRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    token: str = Field(..., min_length=20, max_length=256)
+    full_name: str = Field(..., min_length=2, max_length=200)
+    password: str = Field(..., min_length=10, max_length=128)
+
+
+class MemberRoleUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    role: str = Field(..., pattern="^(admin|recruiter|ml_engineer|viewer)$")
+
+
+class OwnershipTransferRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target_user_id: uuid.UUID
+    previous_owner_new_role: str = Field(
+        default="admin", pattern="^(admin|recruiter|ml_engineer|viewer)$"
+    )
+
+
+class OwnershipTransferResponse(BaseModel):
+    organization_id: uuid.UUID
+    previous_owner_user_id: uuid.UUID
+    previous_owner_new_role: str
+    new_owner_user_id: uuid.UUID
+    message: str
 
 
 class MemberOut(BaseModel):

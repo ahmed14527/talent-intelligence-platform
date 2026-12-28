@@ -1,25 +1,36 @@
-"""Organization settings, RBAC member management, audit log, and dashboard overview endpoints."""
+"""Organization settings, RBAC membership, invitations, ownership transfer, audit log, and overview."""
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Query, status
-from sqlalchemy import select
+import uuid
+
+from fastapi import APIRouter, Depends, Query, Request, status
 from sqlalchemy.orm import Session
 
 from backend.app.api.deps import AuthContext, get_current_auth, get_inference_engine, require_permission
-from backend.app.core.exceptions import ConflictError, NotFoundError
-from backend.app.core.security import Permission, hash_password
+from backend.app.core.config import Settings, get_settings
+from backend.app.core.security import Permission
 from backend.app.database.session import get_db
-from backend.app.models import Membership, User
 from backend.app.repositories.talent import AuditRepository, OrganizationRepository
+from backend.app.schemas.auth import TokenPairResponse
 from backend.app.schemas.common import (
     AuditEventOut,
+    InvitationAcceptRequest,
+    InvitationCreatedResponse,
+    InvitationCreateRequest,
+    InvitationOut,
+    InvitationRegisterAcceptRequest,
     MemberInviteRequest,
     MemberOut,
+    MemberRoleUpdateRequest,
+    MessageResponse,
     OrganizationOut,
     OrganizationUpdate,
+    OwnershipTransferRequest,
+    OwnershipTransferResponse,
 )
 from backend.app.schemas.ml import DashboardOverviewResponse
+from backend.app.services.organization_service import OrganizationService
 from ml.inference.engine import InferenceEngine
 
 router = APIRouter(prefix="/organizations", tags=["Organizations"])
@@ -64,10 +75,9 @@ def dashboard_overview(
 def get_current_organization(
     auth: AuthContext = Depends(get_current_auth),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> OrganizationOut:
-    org = OrganizationRepository(db).get_by_id(auth.organization_id)
-    if org is None:
-        raise NotFoundError("Organization not found.")
+    org = OrganizationService(db, settings).get_current(auth.organization_id)
     return OrganizationOut.model_validate(org)
 
 
@@ -76,21 +86,9 @@ def update_current_organization(
     payload: OrganizationUpdate,
     auth: AuthContext = Depends(require_permission(Permission.ORG_MANAGE)),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> OrganizationOut:
-    org = OrganizationRepository(db).get_by_id(auth.organization_id)
-    if org is None:
-        raise NotFoundError("Organization not found.")
-    for field, val in payload.model_dump(exclude_unset=True).items():
-        setattr(org, field, val)
-    AuditRepository(db).record(
-        organization_id=auth.organization_id,
-        actor_user_id=auth.user_id,
-        action="organization.update",
-        resource_type="organization",
-        resource_id=str(org.id),
-    )
-    db.commit()
-    db.refresh(org)
+    org = OrganizationService(db, settings).update_current(auth, payload)
     return OrganizationOut.model_validate(org)
 
 
@@ -98,72 +96,112 @@ def update_current_organization(
 def list_members(
     auth: AuthContext = Depends(get_current_auth),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> list[MemberOut]:
-    rows = OrganizationRepository(db).list_members(auth.organization_id)
-    return [
-        MemberOut(
-            id=m.id,
-            user_id=u.id,
-            email=u.email,
-            full_name=u.full_name,
-            role=m.role,
-            is_active=m.is_active,
-            created_at=m.created_at,
-        )
-        for m, u in rows
-    ]
+    return OrganizationService(db, settings).list_members(auth)
 
 
 @router.post("/members", response_model=MemberOut, status_code=status.HTTP_201_CREATED)
-def add_member(
+def add_member_disabled(
     payload: MemberInviteRequest,
     auth: AuthContext = Depends(require_permission(Permission.MEMBERS_MANAGE)),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> MemberOut:
-    email = payload.email.strip().lower()
-    user = db.scalar(select(User).where(User.email == email))
-    if user is None:
-        user = User(
-            email=email,
-            full_name=payload.full_name.strip(),
-            password_hash=hash_password(payload.password),
-        )
-        db.add(user)
-        db.flush()
+    """Legacy direct member creation disabled (F-02); use /organizations/invitations."""
+    OrganizationService(db, settings).reject_direct_member_creation(auth, payload.role)
+    raise AssertionError("unreachable")
 
-    existing_mem = db.scalar(
-        select(Membership).where(
-            Membership.user_id == user.id,
-            Membership.organization_id == auth.organization_id,
-        )
-    )
-    if existing_mem is not None:
-        raise ConflictError("User is already a member of this organization.")
 
-    mem = Membership(
-        user_id=user.id,
-        organization_id=auth.organization_id,
-        role=payload.role,
-    )
-    db.add(mem)
-    AuditRepository(db).record(
-        organization_id=auth.organization_id,
-        actor_user_id=auth.user_id,
-        action="organization.member_added",
-        resource_type="membership",
-        metadata={"role": payload.role},
-    )
-    db.commit()
-    db.refresh(mem)
-    return MemberOut(
-        id=mem.id,
-        user_id=user.id,
-        email=user.email,
-        full_name=user.full_name,
-        role=mem.role,
-        is_active=mem.is_active,
-        created_at=mem.created_at,
-    )
+@router.patch("/members/{membership_id}/role", response_model=MemberOut)
+def update_member_role(
+    membership_id: uuid.UUID,
+    payload: MemberRoleUpdateRequest,
+    auth: AuthContext = Depends(require_permission(Permission.MEMBERS_MANAGE)),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> MemberOut:
+    return OrganizationService(db, settings).update_member_role(auth, membership_id, payload)
+
+
+@router.delete("/members/{membership_id}", response_model=MessageResponse)
+def remove_member(
+    membership_id: uuid.UUID,
+    auth: AuthContext = Depends(require_permission(Permission.MEMBERS_MANAGE)),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> MessageResponse:
+    OrganizationService(db, settings).remove_member(auth, membership_id)
+    return MessageResponse(message="Organization member removed.")
+
+
+@router.post(
+    "/invitations",
+    response_model=InvitationCreatedResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_invitation(
+    payload: InvitationCreateRequest,
+    auth: AuthContext = Depends(require_permission(Permission.MEMBERS_MANAGE)),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> InvitationCreatedResponse:
+    return OrganizationService(db, settings).create_invitation(auth, payload)
+
+
+@router.get("/invitations", response_model=list[InvitationOut])
+def list_invitations(
+    limit: int = Query(default=50, ge=1, le=100),
+    auth: AuthContext = Depends(require_permission(Permission.MEMBERS_MANAGE)),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> list[InvitationOut]:
+    return OrganizationService(db, settings).list_invitations(auth, limit=limit)
+
+
+@router.delete("/invitations/{invitation_id}", response_model=InvitationOut)
+def revoke_invitation(
+    invitation_id: uuid.UUID,
+    auth: AuthContext = Depends(require_permission(Permission.MEMBERS_MANAGE)),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> InvitationOut:
+    return OrganizationService(db, settings).revoke_invitation(auth, invitation_id)
+
+
+@router.post("/invitations/accept", response_model=MemberOut)
+def accept_invitation(
+    payload: InvitationAcceptRequest,
+    auth: AuthContext = Depends(get_current_auth),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> MemberOut:
+    return OrganizationService(db, settings).accept_invitation_authenticated(auth, payload)
+
+
+@router.post(
+    "/invitations/register",
+    response_model=TokenPairResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def register_and_accept_invitation(
+    payload: InvitationRegisterAcceptRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> TokenPairResponse:
+    ip = request.client.host if request.client else None
+    return OrganizationService(db, settings).register_and_accept_invitation(payload, ip_address=ip)
+
+
+@router.post("/ownership/transfer", response_model=OwnershipTransferResponse)
+def transfer_ownership(
+    payload: OwnershipTransferRequest,
+    auth: AuthContext = Depends(get_current_auth),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> OwnershipTransferResponse:
+    return OrganizationService(db, settings).transfer_ownership(auth, payload)
 
 
 @router.get("/audit-events", response_model=list[AuditEventOut])
