@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -135,18 +136,30 @@ def require_platform_permission(
     return _checker
 
 
-def get_inference_engine(request: Request) -> InferenceEngine:
-    engine: InferenceEngine | None = getattr(request.app.state, "inference_engine", None)
+def get_inference_engine(request: Request) -> Any:
+    engine: Any = getattr(request.app.state, "inference_engine", None)
     if engine is None:
         settings = get_settings()
-        engine = InferenceEngine(
-            registry_dir=settings.model_registry_dir,
-            device=settings.inference_device,
-            max_batch_size=settings.inference_max_batch_size,
-            timeout_seconds=settings.inference_timeout_seconds,
-            cache_max_items=settings.embedding_cache_max_items,
-            cache_ttl_seconds=settings.embedding_cache_ttl_seconds,
-        )
-        engine.load_all_available()
+        if settings.inference_mode == "remote":
+            from ml.inference.client import RemoteInferenceClient
+
+            engine = RemoteInferenceClient(
+                base_url=settings.inference_service_url,
+                service_secret=settings.inference_service_secret,
+                registry_dir=settings.model_registry_dir,
+                timeout_seconds=settings.inference_timeout_seconds,
+                token_ttl_seconds=settings.inference_service_token_ttl_seconds,
+            )
+            engine.load_all_available()
+        else:
+            engine = InferenceEngine(
+                registry_dir=settings.model_registry_dir,
+                device=settings.inference_device,
+                max_batch_size=settings.inference_max_batch_size,
+                timeout_seconds=settings.inference_timeout_seconds,
+                cache_max_items=settings.embedding_cache_max_items,
+                cache_ttl_seconds=settings.embedding_cache_ttl_seconds,
+            )
+            engine.load_all_available()
         request.app.state.inference_engine = engine
     return engine
