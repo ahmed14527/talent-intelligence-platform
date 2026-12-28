@@ -99,7 +99,12 @@ class MLOpsService:
         )
 
         try:
-            rec = self.engine.registry.promote_to_production(model_name, version)
+            rec = self.engine.registry.promote_to_production(
+                model_name,
+                version,
+                approver_id=str(auth.user_id),
+                reason=f"platform_admin_api_promotion:{req_id}",
+            )
         except RegistryError as exc:
             self.audit.record(
                 organization_id=auth.organization_id,

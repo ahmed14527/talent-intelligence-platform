@@ -29,7 +29,12 @@ def export_model_bundle(
     registry.verify_artifact_integrity(record)
 
     if promote:
-        record = registry.promote_to_production(record.model_name, record.version)
+        record = registry.promote_to_production(
+            record.model_name,
+            record.version,
+            approver_id="cli_export_operator",
+            reason="cli_export_promotion",
+        )
 
     dest = Path(output_dir) / f"{record.model_name}_{record.version}"
     if dest.exists():
