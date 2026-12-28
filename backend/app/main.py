@@ -15,7 +15,13 @@ from backend.app.api.v1.router import api_v1_router
 from backend.app.core.config import Settings, get_settings
 from backend.app.core.exceptions import AppError
 from backend.app.core.logging import configure_logging, get_logger, request_id_ctx, tenant_id_ctx
-from backend.app.core.security import SlidingWindowRateLimiter
+from backend.app.core.rate_limit import (
+    DistributedRateLimiter,
+    build_privacy_safe_rate_key,
+    extract_route_category,
+    parse_trusted_networks,
+    resolve_client_ip,
+)
 from backend.app.core.telemetry import (
     HTTP_REQUEST_LATENCY_SECONDS,
     HTTP_REQUESTS_TOTAL,
@@ -24,6 +30,7 @@ from backend.app.core.telemetry import (
 )
 from backend.app.database.base import Base
 from backend.app.database.session import check_database_health, init_db_engine
+from ml.inference.client import RemoteInferenceClient
 from ml.inference.engine import InferenceEngine
 
 logger = get_logger(__name__)
@@ -32,7 +39,7 @@ logger = get_logger(__name__)
 def create_app(
     settings: Settings | None = None,
     *,
-    inference_engine: InferenceEngine | None = None,
+    inference_engine: Any = None,
 ) -> FastAPI:
     cfg = settings or get_settings()
     configure_logging(cfg.log_level, cfg.log_format)
@@ -46,6 +53,18 @@ def create_app(
 
         if inference_engine is not None:
             app.state.inference_engine = inference_engine
+        elif cfg.inference_mode == "remote":
+            # F-10: Strict remote inference routing — NEVER silently fall back to local weights
+            remote_client = RemoteInferenceClient(
+                base_url=cfg.inference_service_url,
+                service_secret=cfg.inference_service_secret,
+                registry_dir=cfg.model_registry_dir,
+                timeout_seconds=cfg.inference_timeout_seconds,
+                token_ttl_seconds=cfg.inference_service_token_ttl_seconds,
+            )
+            statuses = remote_client.load_all_available()
+            logger.info("Remote inference client initialized", extra={"extra_data": {"status": statuses}})
+            app.state.inference_engine = remote_client
         else:
             ml_engine = InferenceEngine(
                 registry_dir=cfg.model_registry_dir,
@@ -56,14 +75,17 @@ def create_app(
                 cache_ttl_seconds=cfg.embedding_cache_ttl_seconds,
             )
             statuses = ml_engine.load_all_available()
-            logger.info("Inference engine initialized", extra={"extra_data": {"models": statuses}})
+            logger.info("Local inference engine initialized", extra={"extra_data": {"models": statuses}})
             app.state.inference_engine = ml_engine
 
         yield
 
-        eng: InferenceEngine | None = getattr(app.state, "inference_engine", None)
+        eng = getattr(app.state, "inference_engine", None)
         if eng is not None and inference_engine is None:
             eng.shutdown()
+        rl: DistributedRateLimiter | None = getattr(app.state, "rate_limiter", None)
+        if rl is not None:
+            rl.close()
         logger.info("Application shutdown complete")
 
     app = FastAPI(
@@ -74,10 +96,20 @@ def create_app(
         lifespan=lifespan,
     )
 
-    rate_limiter = SlidingWindowRateLimiter(
-        max_requests=cfg.rate_limit_requests_per_minute, window_seconds=60
+    trusted_networks = parse_trusted_networks(cfg.trusted_proxies_list)
+    rate_limiter = DistributedRateLimiter(
+        backend=cfg.rate_limit_backend,
+        redis_url=cfg.redis_url,
+        max_requests=cfg.rate_limit_requests_per_minute,
+        auth_max_requests=cfg.rate_limit_auth_per_minute,
+        window_seconds=60,
+        socket_timeout_seconds=cfg.redis_socket_timeout_seconds,
+        fail_closed_on_sensitive=cfg.rate_limit_fail_closed_in_prod
+        and cfg.app_env in ("staging", "production"),
+        app_env=cfg.app_env,
     )
     app.state.rate_limiter = rate_limiter
+    app.state.trusted_networks = trusted_networks
 
     app.add_middleware(
         CORSMiddleware,
@@ -94,11 +126,18 @@ def create_app(
         tok_ten = tenant_id_ctx.set(None)
         t0 = time.perf_counter()
 
-        # Apply sliding-window rate limiting on API routes (skip health/metrics)
-        client_host = request.client.host if request.client else "unknown"
+        # Apply distributed sliding-window rate limiting on API routes with trusted-proxy resolution (F-14)
         if request.url.path.startswith(cfg.api_v1_prefix):
+            client_ip = resolve_client_ip(request, trusted_networks)
+            route_cat = extract_route_category(request.url.path, cfg.api_v1_prefix)
+            # Include a non-sensitive hash of bearer token when present to separate users behind shared NAT
+            auth_hdr = request.headers.get("Authorization", "")
+            actor_id = auth_hdr if auth_hdr.startswith("Bearer ") else None
+            rl_key = build_privacy_safe_rate_key(
+                client_ip=client_ip, route_category=route_cat, actor_identity=actor_id
+            )
             try:
-                rate_limiter.check(f"{client_host}:{request.url.path.split('/')[3] if len(request.url.path.split('/')) > 3 else 'api'}")
+                rate_limiter.check(rl_key, route_category=route_cat)
             except AppError as exc:
                 request_id_ctx.reset(tok_req)
                 tenant_id_ctx.reset(tok_ten)
