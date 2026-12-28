@@ -17,7 +17,7 @@ from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
 
 from backend.app.core.config import Settings
-from backend.app.core.exceptions import AuthenticationError, RateLimitError
+from backend.app.core.exceptions import AuthenticationError, AuthorizationError, RateLimitError
 
 _password_hasher = PasswordHasher(
     time_cost=2,
@@ -39,7 +39,11 @@ class Role(StrEnum):
 
 
 class Permission(StrEnum):
-    """Fine-grained RBAC permissions."""
+    """Fine-grained organization-scoped (tenant) RBAC permissions.
+
+    Tenant permissions MUST NEVER authorize global cross-tenant mutations
+    such as promoting models in the global ModelRegistry.
+    """
 
     ORG_MANAGE = "org:manage"
     MEMBERS_MANAGE = "members:manage"
@@ -54,6 +58,42 @@ class Permission(StrEnum):
     ML_READ = "ml:read"
     ML_MANAGE = "ml:manage"
     AUDIT_READ = "audit:read"
+
+
+class PlatformPermission(StrEnum):
+    """Explicit platform-level capabilities separate from tenant RBAC.
+
+    Granted exclusively from server-controlled platform administrator records
+    and never derivable from organization roles or client request payloads.
+    """
+
+    PLATFORM_MODEL_PROMOTE = "platform:model:promote"
+    PLATFORM_ADMIN_MANAGE = "platform:admin:manage"
+
+
+# Centralized server-side role hierarchy rank (higher = more privileged).
+ROLE_HIERARCHY_RANK: dict[Role, int] = {
+    Role.VIEWER: 10,
+    Role.RECRUITER: 20,
+    Role.ML_ENGINEER: 30,
+    Role.ADMIN: 40,
+    Role.OWNER: 50,
+}
+
+# Explicit assignable roles for standard membership / invitation flows.
+# Role.OWNER is intentionally excluded: ownership changes MUST use the
+# dedicated owner-only ownership transfer workflow.
+ASSIGNABLE_ROLES_BY_ACTOR: dict[Role, frozenset[Role]] = {
+    Role.OWNER: frozenset({Role.ADMIN, Role.RECRUITER, Role.ML_ENGINEER, Role.VIEWER}),
+    Role.ADMIN: frozenset({Role.RECRUITER, Role.ML_ENGINEER, Role.VIEWER}),
+    Role.RECRUITER: frozenset(),
+    Role.ML_ENGINEER: frozenset(),
+    Role.VIEWER: frozenset(),
+}
+
+INVITABLE_ROLES: frozenset[Role] = frozenset(
+    {Role.ADMIN, Role.RECRUITER, Role.ML_ENGINEER, Role.VIEWER}
+)
 
 
 ROLE_PERMISSIONS: dict[Role, frozenset[Permission]] = {
@@ -110,12 +150,69 @@ ROLE_PERMISSIONS: dict[Role, frozenset[Permission]] = {
 
 
 def has_permission(role: str, permission: Permission) -> bool:
-    """Return True if the given role grants the requested permission."""
+    """Return True if the given tenant role grants the requested tenant permission."""
     try:
         role_enum = Role(role)
     except ValueError:
         return False
     return permission in ROLE_PERMISSIONS[role_enum]
+
+
+def get_platform_permissions(is_platform_admin: bool) -> frozenset[PlatformPermission]:
+    """Resolve platform-level permissions strictly from server-side user privilege state."""
+    if is_platform_admin:
+        return frozenset(PlatformPermission)
+    return frozenset()
+
+
+def can_assign_role(actor_role: str, target_role: str) -> bool:
+    """Return True iff `actor_role` is authorized to assign `target_role` via standard membership flows."""
+    try:
+        actor = Role(actor_role)
+        target = Role(target_role)
+    except ValueError:
+        return False
+    return target in ASSIGNABLE_ROLES_BY_ACTOR[actor]
+
+
+def assert_can_assign_role(actor_role: str, target_role: str) -> Role:
+    """Enforce centralized role assignment hierarchy and return validated target Role."""
+    try:
+        actor = Role(actor_role)
+    except ValueError as exc:
+        raise AuthorizationError("Invalid actor organization role.") from exc
+    try:
+        target = Role(target_role)
+    except ValueError as exc:
+        raise AuthorizationError(f"Unknown or disallowed role '{target_role}'.") from exc
+    if target == Role.OWNER:
+        raise AuthorizationError(
+            "Organization ownership cannot be assigned through standard membership or invitation endpoints. "
+            "Use the controlled ownership transfer workflow."
+        )
+    if target not in ASSIGNABLE_ROLES_BY_ACTOR[actor]:
+        raise AuthorizationError(
+            f"Role '{actor.value}' is not authorized to assign role '{target.value}'."
+        )
+    return target
+
+
+def can_manage_target_member(actor_role: str, target_current_role: str) -> bool:
+    """Return True iff `actor_role` strictly outranks `target_current_role` and target is not owner."""
+    try:
+        actor = Role(actor_role)
+        target = Role(target_current_role)
+    except ValueError:
+        return False
+    if target == Role.OWNER:
+        return False
+    return ROLE_HIERARCHY_RANK[actor] > ROLE_HIERARCHY_RANK[target]
+
+
+def generate_invitation_token() -> tuple[str, str]:
+    """Generate a 256-bit single-use invitation token and its SHA-256 storage digest."""
+    raw = secrets.token_urlsafe(32)
+    return raw, hash_token(raw)
 
 
 def hash_password(plain_password: str) -> str:
