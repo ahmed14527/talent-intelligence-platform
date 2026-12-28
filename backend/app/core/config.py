@@ -54,15 +54,35 @@ class Settings(BaseSettings):
 
     # Redis & Celery
     redis_url: str = "redis://localhost:6379/0"
+    redis_socket_timeout_seconds: float = 1.5
     celery_broker_url: str = "redis://localhost:6379/1"
     celery_result_backend: str = "redis://localhost:6379/2"
-    celery_task_always_eager: bool = True
+    celery_task_always_eager: bool = False
+    celery_broker_connect_timeout_seconds: float = 2.0
+    celery_broker_socket_timeout_seconds: float = 2.0
 
-    # ML & Inference
+    # Distributed Rate Limiting & Trusted Proxies (F-14)
+    rate_limit_backend: Literal["redis", "memory"] = "memory"
+    rate_limit_auth_per_minute: int = 30
+    rate_limit_fail_closed_in_prod: bool = True
+    trusted_proxies: str = "127.0.0.1/32,::1/128"
+
+    # Malware Scanning (F-11)
+    clamav_enabled: bool = False
+    clamav_host: str = "127.0.0.1"
+    clamav_port: int = 3310
+    clamav_timeout_seconds: float = 10.0
+
+    # ML & Inference (F-10)
     model_registry_dir: Path = Path("./models_store")
     mlflow_tracking_uri: str = "file:./mlruns"
     inference_mode: Literal["local", "remote"] = "local"
     inference_service_url: str = "http://localhost:8001"
+    inference_service_secret: str = Field(
+        default="dev-only-inference-service-secret-replace-in-prod-000000",
+        min_length=32,
+    )
+    inference_service_token_ttl_seconds: int = 60
     inference_device: str = "auto"
     inference_max_batch_size: int = 32
     inference_timeout_seconds: float = 15.0
@@ -96,9 +116,20 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "JWT_SECRET_KEY must be set to a strong unique secret in production."
                 )
+            if self.inference_mode == "remote" and (
+                "dev-only" in self.inference_service_secret.lower()
+                or "change_me" in self.inference_service_secret.lower()
+            ):
+                raise ValueError(
+                    "INFERENCE_SERVICE_SECRET must be set to a strong unique secret in production."
+                )
             if self.debug:
                 raise ValueError("DEBUG must be False in production.")
         return self
+
+    @property
+    def trusted_proxies_list(self) -> list[str]:
+        return [p.strip() for p in self.trusted_proxies.split(",") if p.strip()]
 
     @property
     def cors_origins_list(self) -> list[str]:

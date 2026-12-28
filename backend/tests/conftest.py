@@ -12,6 +12,7 @@ from backend.app.core.config import Settings
 from backend.app.database.base import Base
 from backend.app.database.session import init_db_engine
 from backend.app.main import create_app
+from backend.app.workers.celery_app import celery_app
 from backend.app.workers.tasks import set_worker_engine
 from ml.inference.engine import InferenceEngine
 from ml.training.train import (
@@ -130,9 +131,12 @@ def client(
     )
     db_engine = init_db_engine(settings.database_url)
     Base.metadata.create_all(bind=db_engine)
+    prev_eager = celery_app.conf.task_always_eager
+    celery_app.conf.task_always_eager = True
     app = create_app(settings=settings, inference_engine=shared_inference_engine)
     with TestClient(app) as c:
         yield c
+    celery_app.conf.task_always_eager = prev_eager
     db_engine.dispose()
 
 

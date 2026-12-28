@@ -5,9 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
-from typing import Any
+from typing import Any, cast
 
-from sqlalchemy import select
+from kombu.exceptions import OperationalError as KombuOperationalError
+from redis.exceptions import RedisError
+from sqlalchemy import select, update
+from sqlalchemy.engine import CursorResult
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend.app.core.config import Settings
@@ -77,6 +81,107 @@ class IntelligenceService:
         self.job_repo = JobRepository(db)
         self.match_repo = MatchingRepository(db)
 
+    def reserve_idempotency(
+        self,
+        organization_id: uuid.UUID,
+        key: str | None,
+        endpoint: str,
+        payload_dict: dict[str, Any],
+    ) -> tuple[uuid.UUID | None, dict[str, Any] | None]:
+        """Atomically reserve an Idempotency-Key in PostgreSQL/SQLite (F-05).
+
+        Returns `(reservation_id, None)` when the caller owns execution, or
+        `(None, cached_response_body)` when an identical prior request already completed.
+        Raises `409 ConflictError` on payload mismatch or concurrent in-flight duplicate.
+        """
+        if not key:
+            return None, None
+        req_hash = hashlib.sha256(
+            json.dumps(payload_dict, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()
+
+        row = IdempotencyKey(
+            organization_id=organization_id,
+            key=key,
+            endpoint=endpoint,
+            request_hash=req_hash,
+            status="processing",
+            response_status=0,
+            response_body_json={},
+        )
+        try:
+            with self.db.begin_nested():
+                self.db.add(row)
+                self.db.flush()
+            self.db.commit()
+            return row.id, None
+        except IntegrityError:
+            existing = self.db.scalar(
+                select(IdempotencyKey).where(
+                    IdempotencyKey.organization_id == organization_id,
+                    IdempotencyKey.key == key,
+                    IdempotencyKey.endpoint == endpoint,
+                )
+            )
+            if existing is None:
+                raise ConflictError("Concurrent idempotency conflict. Please retry.") from None
+            if existing.request_hash != req_hash:
+                raise ConflictError("Idempotency-Key reused with a different request payload.") from None
+            if existing.status == "completed":
+                return None, existing.response_body_json
+            if existing.status == "failed":
+                # Atomically reclaim a failed attempt for clean retry
+                reclaimed = cast(
+                    CursorResult[Any],
+                    self.db.execute(
+                        update(IdempotencyKey)
+                        .where(
+                            IdempotencyKey.id == existing.id,
+                            IdempotencyKey.status == "failed",
+                        )
+                        .values(status="processing", response_status=0)
+                    ),
+                )
+                self.db.commit()
+                if (reclaimed.rowcount or 0) == 1:
+                    return existing.id, None
+            raise ConflictError(
+                "A request with this Idempotency-Key is already in progress."
+            ) from None
+
+    def complete_idempotency(
+        self,
+        reservation_id: uuid.UUID | None,
+        status_code: int,
+        response_body: dict[str, Any],
+    ) -> None:
+        if reservation_id is None:
+            return
+        self.db.execute(
+            update(IdempotencyKey)
+            .where(IdempotencyKey.id == reservation_id)
+            .values(
+                status="completed",
+                response_status=status_code,
+                response_body_json=response_body,
+            )
+        )
+        self.db.commit()
+
+    def fail_idempotency(self, reservation_id: uuid.UUID | None) -> None:
+        if reservation_id is None:
+            return
+        self.db.rollback()
+        self.db.execute(
+            update(IdempotencyKey)
+            .where(
+                IdempotencyKey.id == reservation_id,
+                IdempotencyKey.status == "processing",
+            )
+            .values(status="failed", response_status=500)
+        )
+        self.db.commit()
+
     def check_idempotency(
         self,
         organization_id: uuid.UUID,
@@ -84,9 +189,12 @@ class IntelligenceService:
         endpoint: str,
         payload_dict: dict[str, Any],
     ) -> tuple[str | None, dict[str, Any] | None]:
+        """Backward-compatible helper delegating to DB lookup."""
         if not key:
             return None, None
-        req_hash = hashlib.sha256(json.dumps(payload_dict, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+        req_hash = hashlib.sha256(
+            json.dumps(payload_dict, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()
         existing = self.db.scalar(
             select(IdempotencyKey).where(
                 IdempotencyKey.organization_id == organization_id,
@@ -97,7 +205,10 @@ class IntelligenceService:
         if existing is not None:
             if existing.request_hash != req_hash:
                 raise ConflictError("Idempotency-Key reused with a different request payload.")
-            return req_hash, existing.response_body_json
+            if existing.status == "completed":
+                return req_hash, existing.response_body_json
+            if existing.status == "processing":
+                raise ConflictError("A request with this Idempotency-Key is already in progress.")
         return req_hash, None
 
     def store_idempotency(
@@ -117,6 +228,7 @@ class IntelligenceService:
                 key=key,
                 endpoint=endpoint,
                 request_hash=request_hash,
+                status="completed",
                 response_status=status_code,
                 response_body_json=response_body,
             )
@@ -254,6 +366,7 @@ class IntelligenceService:
             raise NotFoundError("No matching candidates found for this organization.")
 
         if async_execution:
+            from backend.app.workers.celery_app import celery_app
             from backend.app.workers.tasks import run_batch_matching_task
 
             req_row = MatchingRequest(
@@ -269,13 +382,36 @@ class IntelligenceService:
             self.db.commit()
             self.db.refresh(req_row)
 
-            task = run_batch_matching_task.delay(
+            # Bounded fail-fast broker publish (F-06): never hang indefinitely on Redis outage
+            task_args = [
                 str(req_row.id),
                 str(organization_id),
                 str(job.id),
                 [str(c.id) for c in cands],
                 model_version,
-            )
+            ]
+            try:
+                if celery_app.conf.task_always_eager:
+                    task = run_batch_matching_task.apply_async(args=task_args, retry=False)
+                else:
+                    with celery_app.connection_for_write(
+                        url=celery_app.conf.broker_url,
+                        connect_timeout=float(self.settings.celery_broker_connect_timeout_seconds),
+                    ) as conn:
+                        conn.ensure_connection(max_retries=0)
+                        task = run_batch_matching_task.apply_async(
+                            args=task_args,
+                            connection=conn,
+                            retry=False,
+                        )
+            except (KombuOperationalError, RedisError, TimeoutError, OSError) as exc:
+                req_row.status = "failed"
+                req_row.error_message = "Background task broker temporarily unavailable."
+                self.db.commit()
+                raise ServiceUnavailableError(
+                    "Background task queue is temporarily unavailable. Please retry later."
+                ) from exc
+
             req_row.task_id = task.id
             self.db.commit()
             loaded = self.match_repo.get_request(organization_id, req_row.id)
